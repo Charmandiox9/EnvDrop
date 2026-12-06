@@ -49,21 +49,22 @@ Plan por fases basado en la arquitectura y requisitos definidos en `secret-shari
 - **Criterio de terminado (DoD):**
   - [x] El emisor puede cargar un `.env` de forma acotada mediante `policy` + `env_parser`, revisar hallazgos de `scanner`, filtrar variables con valores ocultos en `envdrop-app` y generar un `TransferPackage` en memoria listo para enviar.
 
-## Fase 3: Relay WSS efímero y sesiones temporales
+## Fase 3: Relay WSS efímero y sesiones temporales [Completada]
 
 **Objetivo:** crear el servidor de señalización/retransmisión sin estado persistente.
 
 - **Tareas:**
-  1. Implementar servidor WebSocket en `crates/envdrop-relay` (Rust) con salas temporales identificadas por un `session_id` aleatorio de alta entropía (`SESSION_ID_BYTES = 16`).
-  2. Reglas de sala:
-     - Máximo 2 participantes (emisor y receptor).
-     - TTL automático en memoria (`SESSION_TTL_SECS = 300`, o Redis con TTL si se requiere multi-instancia) que destruye la sala al expirar o desconectarse.
-     - Sin persistencia en disco, sin backups y sin logging de payloads.
-  3. Protecciones de red y abuso:
-     - Rate limiting por IP y por sesión.
-     - Límite estricto de tamaño de mensaje (`MAX_PAYLOAD_BYTES = 262144`) y duración máxima de conexión.
-  4. Empaquetar `crates/envdrop-relay` con `Dockerfile` y configuración de ejemplo para **NGINX + TLS (WSS)**.
-- **Criterio de terminado (DoD):** dos clientes locales pueden conectarse por WSS a una sala temporal, intercambiar frames opacos y la sala se destruye al finalizar o expirar el TTL.
+  1. [x] Implementar servidor WebSocket en `crates/envdrop-relay` (Axum con endpoints `/ws` y `/health`) con salas temporales en `RoomManager` en memoria identificadas por un `session_id` CSPRNG de alta entropía (`SESSION_ID_BYTES = 16`) validado con `envdrop_core::protocol::validate_session_id`.
+  2. [x] Reglas de sala:
+     - [x] Máximo 2 participantes por sala (emisor y receptor).
+     - [x] TTL automático en memoria (`SESSION_TTL_SECS = 300`) mediante tarea de limpieza (*TTL reaper*) que destruye la sala al expirar o desconectarse.
+     - [x] Sin persistencia en disco, sin backups y sin logging de payloads ni secretos.
+  3. [x] Protecciones de red y abuso:
+     - [x] Rate limiting por IP (`IpRateLimiter`), por sesión (`SessionRateLimiter`) y límite de mensajes PAKE por sesión (`MAX_PAKE_ATTEMPTS = 5`).
+     - [x] Límite estricto de tamaño de mensaje (`MAX_PAYLOAD_BYTES = 262144`) y duración máxima de conexión.
+  4. [x] Empaquetar `crates/envdrop-relay` en `deploy/relay/` con `Dockerfile`, `nginx.conf` (TLS/WSS sin `access_log`), `docker-compose.yml` y guía de autoalojamiento (`deploy/relay/README.md`).
+- **Criterio de terminado (DoD):**
+  - [x] Dos clientes locales pueden conectarse por WebSocket/WSS a una sala temporal en `envdrop-relay`, intercambiar frames opacos acotados y la sala se destruye al finalizar o expirar el TTL.
 
 ## Fase 4: Emparejamiento autenticado (PAKE) y canal E2EE
 
