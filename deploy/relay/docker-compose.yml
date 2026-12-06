@@ -1,0 +1,49 @@
+services:
+  relay:
+    build:
+      context: ../..
+      dockerfile: deploy/relay/Dockerfile
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    environment:
+      - ENVDROP_RELAY_BIND=0.0.0.0:8080
+      - ENVDROP_TRUST_PROXY=true
+      - ENVDROP_SESSION_TTL_SECS=300
+      - ENVDROP_MAX_CONN_SECS=330
+      - ENVDROP_MAX_ROOMS=1024
+      - ENVDROP_IP_RATE_LIMIT=60
+      - ENVDROP_SESSION_MSG_RATE=20
+      - ENVDROP_LOG=info
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "443:443"
+      - "80:80"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    tmpfs:
+      - /var/cache/nginx:rw,noexec,nosuid,size=16m
+      - /var/run:rw,noexec,nosuid,size=4m
+    depends_on:
+      - relay
+    restart: unless-stopped
