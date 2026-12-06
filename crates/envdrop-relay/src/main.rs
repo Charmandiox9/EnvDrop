@@ -1,13 +1,25 @@
-//! Phase 0 placeholder binary for the EnvDrop blind relay service.
+//! Binary entry point for the EnvDrop ephemeral blind WebSocket relay.
 
-use envdrop_core::limits::{PROTOCOL_VERSION, SESSION_TTL_SECS};
+use envdrop_core::limits::PROTOCOL_VERSION;
 use envdrop_core::logging::init_safe_logging;
+use envdrop_relay::bind_and_serve;
+use envdrop_relay::config::RelayConfig;
 
-fn main() {
+#[tokio::main]
+async fn main() {
     init_safe_logging("info");
+
+    let config = RelayConfig::from_env();
     tracing::info!(
+        bind_addr = %config.bind_addr,
         protocol_version = PROTOCOL_VERSION,
-        session_ttl_secs = SESSION_TTL_SECS,
-        "envdrop-relay phase 0 stub ready"
+        session_ttl_secs = config.session_ttl.as_secs(),
+        trust_proxy_headers = config.trust_proxy_headers,
+        "starting envdrop-relay"
     );
+
+    if let Err(err) = bind_and_serve(config).await {
+        tracing::error!(error = %err, "envdrop-relay exited with error");
+        std::process::exit(1);
+    }
 }
