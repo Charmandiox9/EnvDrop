@@ -18,4 +18,5 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 tokio-tungstenite = { workspace = true }
