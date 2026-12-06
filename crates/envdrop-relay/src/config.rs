@@ -67,6 +67,11 @@ impl RelayConfig {
             && let Some(parsed) = parse_env_value::<SocketAddr>("ENVDROP_RELAY_BIND", &val)
         {
             config.bind_addr = parsed;
+        } else if let Some(val) = lookup("PORT")
+            && let Some(port) = parse_env_value::<u16>("PORT", &val)
+            && port > 0
+        {
+            config.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         }
 
         if let Some(val) = lookup("ENVDROP_SESSION_TTL_SECS")
@@ -193,5 +198,41 @@ mod tests {
         assert_eq!(cfg.ip_rate_limit_per_min, 120);
         assert_eq!(cfg.session_msg_rate_limit_per_sec, 20);
         assert!(cfg.trust_proxy_headers);
+    }
+
+    #[test]
+    fn port_fallback_and_precedence_with_relay_bind() {
+        let mut only_port = HashMap::new();
+        only_port.insert("PORT", "4321");
+        let cfg_port = RelayConfig::from_lookup(|k| only_port.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(
+            cfg_port.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4321)
+        );
+
+        let mut zero_port = HashMap::new();
+        zero_port.insert("PORT", "0");
+        let cfg_zero = RelayConfig::from_lookup(|k| zero_port.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(
+            cfg_zero.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)
+        );
+
+        let mut bad_port = HashMap::new();
+        bad_port.insert("PORT", "not_a_port");
+        let cfg_bad = RelayConfig::from_lookup(|k| bad_port.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(
+            cfg_bad.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)
+        );
+
+        let mut both = HashMap::new();
+        both.insert("ENVDROP_RELAY_BIND", "127.0.0.1:9191");
+        both.insert("PORT", "4321");
+        let cfg_both = RelayConfig::from_lookup(|k| both.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(
+            cfg_both.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9191)
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Multi-stage build for envdrop-relay (build context: repository root).
 # Requires Rust >= 1.95 per workspace Cargo.toml (`rust-version = "1.95"`).
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /build
 
@@ -24,7 +24,7 @@ COPY --from=builder /build/target/release/envdrop-relay /usr/local/bin/envdrop-r
 
 USER envdrop
 
-ENV ENVDROP_RELAY_BIND=0.0.0.0:8080
+ENV PORT=8080
 ENV ENVDROP_TRUST_PROXY=true
 ENV ENVDROP_LOG=info
 
