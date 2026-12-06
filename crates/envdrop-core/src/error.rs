@@ -37,6 +37,26 @@ pub enum CoreError {
     #[error("file size {size} bytes exceeds maximum of {max} bytes")]
     FileTooLarge { size: u64, max: u64 },
 
+    /// Variable count exceeds the configured transfer or file limit.
+    #[error("variable count {count} exceeds maximum of {max}")]
+    TooManyVariables { count: usize, max: usize },
+
+    /// Single environment variable value exceeds the configured byte limit.
+    #[error("value on line {line} has size {size} bytes, exceeding maximum of {max} bytes")]
+    ValueTooLarge {
+        line: usize,
+        size: usize,
+        max: usize,
+    },
+
+    /// `.env` file syntax or encoding error at the specified 1-based line number.
+    #[error("invalid .env syntax on line {line}: {reason}")]
+    EnvParseError { line: usize, reason: &'static str },
+
+    /// Attempted to construct a transfer package with no selected variables.
+    #[error("cannot prepare transfer package with zero selected variables")]
+    EmptyTransferPackage,
+
     /// Underlying filesystem I/O error.
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),

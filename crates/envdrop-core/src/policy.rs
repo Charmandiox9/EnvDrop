@@ -1,15 +1,27 @@
 //! Filesystem authorization policies preventing path traversal, symlinks, and oversized files.
 
 use std::ffi::OsString;
+use std::fmt;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+
+use zeroize::Zeroize as _;
 
 use crate::error::CoreError;
 use crate::limits::MAX_ENV_FILE_BYTES;
 
 /// A canonicalized filesystem path vetted against traversal, symlink, and size policies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthorizedPath {
     path: PathBuf,
+}
+
+impl fmt::Debug for AuthorizedPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AuthorizedPath")
+            .field(&self.display_name())
+            .finish()
+    }
 }
 
 impl AuthorizedPath {
@@ -93,6 +105,45 @@ impl AuthorizedPath {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| String::from("<unknown>"))
+    }
+
+    /// Re-verifies symlink, file-type, and size policies, then reads the file into a UTF-8 `String`.
+    pub fn read_to_string_bounded(&self) -> Result<String, CoreError> {
+        let meta = std::fs::symlink_metadata(self.as_path())?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::SymlinkRejected);
+        }
+        if !meta.is_file() {
+            return Err(CoreError::NonRegularFileRejected);
+        }
+        if meta.len() > MAX_ENV_FILE_BYTES {
+            return Err(CoreError::FileTooLarge {
+                size: meta.len(),
+                max: MAX_ENV_FILE_BYTES,
+            });
+        }
+
+        let file = std::fs::File::open(self.as_path())?;
+        let mut bytes = Vec::new();
+        file.take(MAX_ENV_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+
+        if bytes.len() as u64 > MAX_ENV_FILE_BYTES {
+            let size = bytes.len() as u64;
+            bytes.zeroize();
+            return Err(CoreError::FileTooLarge {
+                size,
+                max: MAX_ENV_FILE_BYTES,
+            });
+        }
+
+        String::from_utf8(bytes).map_err(|err| {
+            let mut raw = err.into_bytes();
+            raw.zeroize();
+            CoreError::EnvParseError {
+                line: 1,
+                reason: "file is not valid UTF-8",
+            }
+        })
     }
 }
 
@@ -259,5 +310,76 @@ mod tests {
             }
             Err(err) => panic!("unexpected symlink setup failure: {err}"),
         }
+    }
+
+    #[test]
+    fn debug_format_hides_parent_directory() {
+        let dir = TempDirGuard::new("debug_redacted");
+        let file_path = dir.path.join("secret.env");
+        fs::write(&file_path, b"KEY=value\n").expect("write file");
+
+        let authorized =
+            AuthorizedPath::authorize_existing_file(file_path).expect("authorize existing file");
+        let debug_output = format!("{authorized:?}");
+        assert_eq!(debug_output, "AuthorizedPath(\"secret.env\")");
+        assert!(!debug_output.contains("envdrop_policy_debug_redacted"));
+    }
+
+    #[test]
+    fn read_to_string_bounded_reads_valid_file() {
+        let dir = TempDirGuard::new("read_valid");
+        let file_path = dir.path.join("valid.env");
+        fs::write(&file_path, b"FOO=bar\nBAZ=qux\n").expect("write valid file");
+
+        let authorized =
+            AuthorizedPath::authorize_existing_file(file_path).expect("authorize valid file");
+        let content = authorized
+            .read_to_string_bounded()
+            .expect("read bounded file");
+        assert_eq!(content, "FOO=bar\nBAZ=qux\n");
+    }
+
+    #[test]
+    fn read_to_string_bounded_rejects_invalid_utf8() {
+        let dir = TempDirGuard::new("invalid_utf8");
+        let file_path = dir.path.join("bad.env");
+        fs::write(&file_path, b"KEY=\xff\xfe\xfd\n").expect("write invalid utf8 file");
+
+        let authorized =
+            AuthorizedPath::authorize_existing_file(file_path).expect("authorize file");
+        let err = authorized
+            .read_to_string_bounded()
+            .expect_err("invalid UTF-8 must be rejected");
+        assert!(matches!(
+            err,
+            CoreError::EnvParseError {
+                line: 1,
+                reason: "file is not valid UTF-8"
+            }
+        ));
+    }
+
+    #[test]
+    fn read_to_string_bounded_rejects_oversized_file() {
+        let dir = TempDirGuard::new("read_oversized");
+        let file_path = dir.path.join("small_then_huge.env");
+        fs::write(&file_path, b"KEY=1\n").expect("write small file");
+
+        let authorized =
+            AuthorizedPath::authorize_existing_file(file_path.clone()).expect("authorize file");
+
+        let mut file = File::create(&file_path).expect("reopen file");
+        file.set_len(MAX_ENV_FILE_BYTES + 1)
+            .expect("extend file beyond limit");
+        file.flush().expect("flush extended file");
+
+        let err = authorized
+            .read_to_string_bounded()
+            .expect_err("oversized file must be rejected on bounded read");
+        assert!(matches!(
+            err,
+            CoreError::FileTooLarge { size, max }
+                if size == MAX_ENV_FILE_BYTES + 1 && max == MAX_ENV_FILE_BYTES
+        ));
     }
 }
