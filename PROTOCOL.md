@@ -61,30 +61,34 @@ Todos los mensajes intercambiados sobre WebSocket utilizan JSON UTF-8 con la est
 {"version":1,"session_id":"a1b2c3d4e5f60718293a4b5c6d7e8f90","payload":{"type":"encrypted_frame","seq":1,"nonce_b64":"<24 bytes base64>","ciphertext_b64":"<ciphertext+tag base64>"}}
 ```
 
-## 3. Emparejamiento autenticado y canal E2EE (Fase 4)
+## 3. Emparejamiento autenticado y canal E2EE
 
 El establecimiento del canal seguro no depende de la honestidad del relay ni utiliza el código de invitación directamente como clave de cifrado.
 
-1. **Invitación corta de un solo uso y SPAKE2:**
-   - El emisor genera un código de invitación temporal de un solo uso y lo transmite al receptor por un canal independiente.
-   - Ambos extremos ejecutan **SPAKE2 sobre el grupo Ed25519** (RFC 9382 / crate `spake2`) intercambiando mensajes `pake_message`.
+1. **Invitación efímera de un solo uso y SPAKE2:**
+   - El emisor genera un código de invitación efímero de un solo uso con **80 bits de entropía CSPRNG** sobre un alfabeto inequívoco de 32 caracteres (`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`, omitiendo `0`, `1`, `I` y `O`), formateado como `XXXX-XXXX-XXXX-XXXX`.
+   - La invitación puede compartirse por un canal independiente como `<session_id>.<passphrase>` o mediante URI QR offline `envdrop://v1?sid=<session_id>&code=<passphrase>`.
+   - Ambos extremos ejecutan **SPAKE2 sobre el grupo Ed25519** (RFC 9382 / crate `spake2`) intercambiando mensajes `pake_message` con identidades explícitamente vinculadas al `session_id`:
+     - Emisor (`A`): `envdrop-v1-sender:<session_id>`
+     - Receptor (`B`): `envdrop-v1-receiver:<session_id>`
    - Cualquier error de autenticación o superación de `MAX_PAKE_ATTEMPTS = 5` invalida e interrumpe la sesión de inmediato.
 
 2. **Derivación de claves con separación de dominio (HKDF-SHA256):**
-   - A partir del secreto compartido producido por SPAKE2, ambos clientes derivan tres subclaves independientes mediante **HKDF-SHA256** usando etiquetas de dominio explícitas:
-     - `envdrop-v1-tx-sender`: clave AEAD para frames enviados por el emisor al receptor.
-     - `envdrop-v1-tx-receiver`: clave AEAD para frames enviados por el receptor al emisor.
-     - `envdrop-v1-sas`: material criptográfico para el código de verificación mutua.
+   - A partir del secreto compartido producido por SPAKE2 (usando `session_id` en UTF-8 como *salt*), ambos clientes derivan tres subclaves independientes mediante **HKDF-SHA256** con etiquetas de dominio explícitas:
+     - `envdrop-v1-tx-sender`: clave AEAD de 32 bytes para frames enviados por el emisor al receptor.
+     - `envdrop-v1-tx-receiver`: clave AEAD de 32 bytes para frames enviados por el receptor al emisor.
+     - `envdrop-v1-sas`: 16 bytes de material criptográfico para derivar el código de verificación mutua.
 
-3. **Confirmación mutua por SAS (*Short Authentication String*):**
-   - Ambos dispositivos derivan de `envdrop-v1-sas` un código corto legible (**SAS de 6 dígitos o palabras**) y lo muestran en pantalla.
-   - El usuario debe verificar visualmente que ambos códigos coinciden antes de avanzar. Sin esta confirmación no se envía el manifiesto ni ningún valor secreto, mitigando ataques *Man-in-the-Middle*.
+3. **Confirmación explícita de clave y confirmación mutua por SAS (*Short Authentication String*):**
+   - Inmediatamente tras finalizar SPAKE2, ambos extremos cifran y envían el payload fijo `envdrop-v1-key-confirm` en el primer `encrypted_frame` (`seq = 1`) y verifican en tiempo constante el frame `seq = 1` del par antes de mostrar el SAS en pantalla.
+   - Una vez confirmada la clave, ambos dispositivos derivan de `envdrop-v1-sas` un código corto legible (**SAS de 6 dígitos agrupados + 3 palabras**, p. ej. `123-456 · acorn-beacon-cedar`, a partir de una lista inequívoca de 256 palabras) y lo muestran al usuario.
+   - Tras verificar visualmente que ambos códigos coinciden, cada extremo cifra y envía el payload `envdrop-v1-sas-ok` (habitualmente `seq = 2`) antes de avanzar al estado `manifest_review`. Sin confirmación mutua no se envía el manifiesto ni ningún valor secreto, mitigando ataques *Man-in-the-Middle*.
 
 4. **Cifrado autenticado y protección antirreplay:**
-   - Cada `encrypted_frame` se cifra con **XChaCha20-Poly1305** utilizando un **nonce único de 24 bytes** por mensaje.
-   - Los datos asociados autenticados (**AAD**) vinculan criptográficamente el contexto completo del frame:
-     `AAD = (version || session_id || seq || direction)`
-     donde `direction` distingue inequívocamente el sentido emisor->receptor del sentido receptor->emisor.
+   - Cada `encrypted_frame` se cifra con **XChaCha20-Poly1305** utilizando un **nonce único CSPRNG de 24 bytes** por mensaje.
+   - Los datos asociados autenticados (**AAD**) vinculan criptográficamente el contexto completo del frame con la siguiente disposición binaria exacta:
+     `version (u16 BE) || sid_len (u16 BE) || sid_bytes || seq (u64 BE) || direction (u8)`
+     donde `direction` toma el valor `0x01` para el sentido emisor -> receptor y `0x02` para el sentido receptor -> emisor.
    - El contador de secuencia `seq` inicia en `1` y debe ser **estrictamente creciente** (`seq >= 1`, `seq_nuevo > seq_anterior`) por cada dirección. Frames duplicados, reordenados o con `seq == 0` se rechazan y cierran la sesión.
    - Al concluir o abortar la sesión, claves temporales y buffers sensibles se limpian en memoria (`zeroize`).
 

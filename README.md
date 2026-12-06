@@ -2,7 +2,7 @@
 
 Aplicación multiplataforma **local-first** y **100% Rust** para compartir variables de entorno (`.env`) y secretos entre desarrolladores con cifrado de extremo a extremo (E2EE) sobre un relay WebSocket efímero sin persistencia.
 
-> **Estado actual:** Fases 0, 1, 2 y 3 completadas (base 100% Rust, parser `.env` estático, Secret Scanner local heurístico, filtrado con valores ocultos por defecto, `TransferPackage` en memoria, relay WebSocket ciego y efímero `envdrop-relay`, y stack de despliegue Docker/NGINX WSS en [`deploy/relay/`](deploy/relay/README.md)). Las pruebas iniciales deben ejecutarse exclusivamente con los archivos ficticios de [`fixtures/`](fixtures/sample.env). No utilizar con credenciales reales hasta completar la fase de E2EE (Fase 4) y la auditoría de seguridad descritas en [`mvp-plan.md`](mvp-plan.md).
+> **Estado actual:** Fases 0, 1, 2, 3 y 4 completadas (base 100% Rust, parser `.env` estático, Secret Scanner local heurístico, filtrado con valores ocultos por defecto, `TransferPackage` en memoria, relay WebSocket ciego y efímero `envdrop-relay`, stack Docker/NGINX WSS en [`deploy/relay/`](deploy/relay/README.md), emparejamiento SPAKE2 con invitación efímera y QR offline, derivación HKDF-SHA256, verificación mutua por SAS y canal XChaCha20-Poly1305 verificado). Las pruebas iniciales deben ejecutarse exclusivamente con los archivos ficticios de [`fixtures/`](fixtures/sample.env). No utilizar con credenciales reales hasta completar la Fase 5 (recepción/merge/escritura segura) y la auditoría independiente descritas en [`mvp-plan.md`](mvp-plan.md).
 
 ## Estructura del workspace
 
@@ -19,8 +19,8 @@ El repositorio está organizado como un workspace Cargo 100% Rust:
 │   ├── sample.env
 │   └── sample-conflict.env
 └── crates/
-    ├── envdrop-core/           # Límites, protocolo, policy (lectura acotada), env_parser, scanner y package
-    ├── envdrop-app/            # GUI nativa (egui / eframe 0.38.0 + glow + rfd) con revisión del emisor y valores ocultos
+    ├── envdrop-core/           # Límites, protocolo, invite, crypto (SPAKE2/HKDF/SAS/XChaCha20-Poly1305), policy, env_parser, scanner y package
+    ├── envdrop-app/            # GUI nativa (egui / eframe 0.38.0 + glow + rfd), QR offline (qr.rs), session_worker y verificación mutua SAS
     └── envdrop-relay/          # Relay WSS efímero en memoria (/ws, /health) sin persistencia en disco
 ```
 

@@ -66,19 +66,20 @@ Plan por fases basado en la arquitectura y requisitos definidos en `secret-shari
 - **Criterio de terminado (DoD):**
   - [x] Dos clientes locales pueden conectarse por WebSocket/WSS a una sala temporal en `envdrop-relay`, intercambiar frames opacos acotados y la sala se destruye al finalizar o expirar el TTL.
 
-## Fase 4: Emparejamiento autenticado (PAKE) y canal E2EE
+## Fase 4: Emparejamiento autenticado (PAKE) y canal E2EE [Completada]
 
 **Objetivo:** garantizar confidencialidad, integridad y autenticidad de extremo a extremo sin confiar en el relay.
 
 - **Tareas:**
-  1. Implementar generación de invitación de un solo uso (código corto legible + QR opcional) en el emisor.
-  2. Implementar el handshake **SPAKE2** entre emisor y receptor sobre el relay WSS:
-     - Bloquear e invalidar la sesión tras `MAX_PAKE_ATTEMPTS = 5` intentos fallidos para frenar fuerza bruta.
-     - Derivar claves de cifrado de sesión mediante HKDF-SHA256 (`envdrop-v1-tx-sender`, `envdrop-v1-tx-receiver`, `envdrop-v1-sas`) y un **SAS de 6 dígitos/palabras** que ambos usuarios comparen visualmente antes de autorizar el envío.
-  3. Implementar la capa de transporte cifrado (**XChaCha20-Poly1305**):
-     - Nonces únicos de 24 bytes por mensaje, AAD `(version || session_id || seq || direction)` y contador de secuencia monotónico (`seq >= 1`) para protección antirreplay.
-  4. Manejar errores de autenticación y cierre limpio de sesión con limpieza de claves temporales en memoria (`zeroize`).
-- **Criterio de terminado (DoD):** ambos dispositivos establecen un canal E2EE verificado por SAS; el relay solo ve ciphertext y cualquier manipulación o código incorrecto aborta la sesión.
+  1. [x] Implementar generación de invitación efímera de un solo uso en `crates/envdrop-core/src/invite.rs` (`invite::InviteCode`: 80 bits CSPRNG en alfabeto inequívoco de 32 caracteres `XXXX-XXXX-XXXX-XXXX`, formato compartible `<session_id>.<passphrase>` y URI QR `envdrop://v1?sid=<session_id>&code=<passphrase>`) y renderizado QR offline en `crates/envdrop-app/src/qr.rs`.
+  2. [x] Implementar el handshake **SPAKE2** (`crypto::{PakeHandshake, PakeAttemptGuard}` sobre Ed25519 con identidades vinculadas a `session_id`) entre emisor y receptor sobre el relay WebSocket/WSS:
+     - [x] Bloquear e invalidar la sesión tras `MAX_PAKE_ATTEMPTS = 5` intentos fallidos mediante `PakeAttemptGuard` para frenar fuerza bruta.
+     - [x] Derivar claves direccionales y material SAS mediante HKDF-SHA256 (`envdrop-v1-tx-sender`, `envdrop-v1-tx-receiver`, `envdrop-v1-sas`), ejecutar confirmación explícita de clave (`envdrop-v1-key-confirm` en `seq = 1`) y exponer `crypto::SasCode` (**6 dígitos + 3 palabras**) para verificación visual mutua (`envdrop-v1-sas-ok`) en `crates/envdrop-app/src/session_worker.rs`.
+  3. [x] Implementar la capa de transporte cifrado en `crypto::SecureChannel` (**XChaCha20-Poly1305**):
+     - [x] Nonces únicos de 24 bytes por mensaje, AAD binario `version (u16 BE) || sid_len (u16 BE) || sid_bytes || seq (u64 BE) || direction (u8)` y contador de secuencia monotónico (`seq >= 1`) para protección antirreplay.
+  4. [x] Manejar errores de autenticación, política de transporte seguro en `envdrop-app` (`wss://` obligatorio salvo `ws://localhost` / loopback local en `session_worker.rs`) y cierre limpio de sesión con limpieza de claves temporales en memoria (`zeroize`).
+- **Criterio de terminado (DoD):**
+  - [x] Ambos dispositivos establecen un canal E2EE verificado por SAS con `InviteCode`, `PakeHandshake`, `SecureChannel` y `envdrop-app` (`session_worker.rs`, `qr.rs`); el relay solo ve ciphertext y las pruebas de integración en `crates/envdrop-relay/tests/e2e_crypto_integration.rs` validan que cualquier manipulación, replay o código incorrecto aborta la sesión.
 
 ## Fase 5: Recepción, Smart ENV Merge, Git Protection y escritura segura
 
