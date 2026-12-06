@@ -105,15 +105,17 @@ Plan por fases basado en la arquitectura y requisitos definidos en `secret-shari
 **Objetivo:** validar el modelo de amenazas antes de usar secretos reales.
 
 - **Tareas:**
-  1. **Suite de pruebas de seguridad automatizadas:**
-     - Fuerza bruta en PAKE (verifica bloqueo tras `MAX_PAKE_ATTEMPTS = 5` intentos).
-     - Replay attack y alteración de ciphertext/AAD.
-     - Prevención de *path traversal* y *symlink attacks* al escribir.
-     - Verificación de permisos `0600`/ACL en archivos creados.
-  2. **Auditoría de fugas:** revisar logs de cliente, relay y crash reports para asegurar cero exposición de secretos o rutas locales en el servidor.
-  3. **Prueba en entorno real:** desplegar `crates/envdrop-relay` con Docker + NGINX + TLS y probar entre redes distintas.
-  4. **Empaquetado:** generar binarios e instaladores nativos en Rust para Windows, macOS y Linux y documentar guía de *self-hosting* del relay.
-- **Criterio de terminado (DoD):** todas las pruebas pasan, flujo E2EE validado en redes separadas y release MVP etiquetado con advertencia clara mientras no cuente con auditoría externa.
+  1. [x] **Suite de pruebas de seguridad automatizadas:** implementada en [`crates/envdrop-core/tests/security_suite.rs`](crates/envdrop-core/tests/security_suite.rs) (5 tests) y [`crates/envdrop-relay/tests/security_relay_suite.rs`](crates/envdrop-relay/tests/security_relay_suite.rs) (4 tests):
+     - [x] Fuerza bruta en PAKE (bloqueo en `PakeAttemptGuard` tras `MAX_PAKE_ATTEMPTS = 5` intentos y cierre de sala por inundación PAKE en el relay).
+     - [x] Replay attack, detección MITM por SAS no coincidente y alteración de ciphertext/nonce/AAD (`session_id`, `seq`, dirección).
+     - [x] Prevención de *path traversal* (`ParentDir`), *symlink attacks* y carrera TOCTOU en padre y destino al escribir.
+     - [x] Verificación de permisos `0600` (Unix) / ACL exclusiva al usuario actual vía `icacls.exe` (Windows) en archivos creados y sobrescrituras atómicas.
+  2. [x] **Auditoría de fugas:** `install_safe_panic_hook` en [`crates/envdrop-core/src/logging.rs`](crates/envdrop-core/src/logging.rs) activado en `envdrop-app` y `envdrop-relay` (`panic_redacted = true` sin payload ni rutas locales), verificado junto a las pruebas `leak_audit_redacts_secrets_and_local_paths_across_core_types`, `session_event_and_app_state_leak_audit` ([`crates/envdrop-app/src/app.rs`](crates/envdrop-app/src/app.rs)) y `relay_zero_leak_audit_of_wire_traffic_and_room_state`.
+  3. [ ] **Prueba en entorno real:** desplegar `crates/envdrop-relay` con Docker + NGINX + TLS y probar entre redes distintas. *(Guías, checklist y manifiestos `deploy/relay/` listos en [`deploy/relay/README.md`](deploy/relay/README.md) y [`SECURITY.md`](SECURITY.md); pendiente únicamente su ejecución manual en un servidor externo con DNS/TLS entre redes separadas).*
+  4. [x] **Empaquetado:** `[profile.release]` endurecido en [`Cargo.toml`](Cargo.toml) (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`), flujo multiplataforma en [`.github/workflows/release.yml`](.github/workflows/release.yml), [`scripts/package-release.ps1`](scripts/package-release.ps1) verificado localmente generando `envdrop-0.1.0-windows-x86_64.zip`, [`scripts/package-release.sh`](scripts/package-release.sh) para macOS/Linux y guía de *self-hosting* en [`deploy/relay/README.md`](deploy/relay/README.md).
+- **Criterio de terminado (DoD):**
+  - [x] Suites de seguridad automatizadas y auditoría de fugas pasando en todo el workspace, advertencia explícita pre-auditoría publicada en [`SECURITY.md`](SECURITY.md) y visible en la UI de `envdrop-app`, y empaquetado multiplataforma implementado.
+  - [ ] Validación manual en vivo del flujo E2EE en redes separadas sobre `deploy/relay/` con DNS/TLS real y etiqueta de release MVP pública (`v0.1.0`).
 
 ## Post-MVP (Siguientes iteraciones)
 

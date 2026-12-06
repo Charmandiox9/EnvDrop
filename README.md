@@ -2,7 +2,7 @@
 
 Aplicación multiplataforma **local-first** y **100% Rust** para compartir variables de entorno (`.env`) y secretos entre desarrolladores con cifrado de extremo a extremo (E2EE) sobre un relay WebSocket efímero sin persistencia.
 
-> **Estado actual:** Fases 0, 1, 2, 3, 4 y 5 completadas (base 100% Rust, parser `.env` estático, Secret Scanner local heurístico, filtrado con valores ocultos por defecto, `TransferPackage` en memoria, relay WebSocket ciego y efímero `envdrop-relay`, stack Docker/NGINX WSS en [`deploy/relay/`](deploy/relay/README.md), emparejamiento SPAKE2 con invitación efímera y QR offline, derivación HKDF-SHA256, verificación mutua por SAS, canal XChaCha20-Poly1305 verificado, revisión de manifiesto cifrado, Git Protection, Smart ENV Merge, doble autorización y escritura atómica con permisos restrictivos `0600`/ACL). Las pruebas actuales deben ejecutarse exclusivamente con los archivos ficticios de [`fixtures/`](fixtures/sample.env). No utilizar con credenciales reales hasta completar la Fase 6 (suite de pruebas de seguridad entre redes distintas, hardening y empaquetado MVP) y una auditoría independiente descritas en [`mvp-plan.md`](mvp-plan.md).
+> **Estado actual:** Fases 0, 1, 2, 3, 4 y 5 completadas, y endurecimiento técnico de **Fase 6** implementado (base 100% Rust, parser `.env` estático, Secret Scanner local heurístico, `TransferPackage` en memoria, relay WebSocket ciego y efímero `envdrop-relay`, stack Docker/NGINX WSS en [`deploy/relay/`](deploy/relay/README.md), emparejamiento SPAKE2 con invitación efímera y QR offline, derivación HKDF-SHA256, verificación mutua por SAS, canal XChaCha20-Poly1305 verificado, revisión de manifiesto cifrado, Git Protection, Smart ENV Merge, doble autorización, escritura atómica `0600`/ACL, suites automatizadas de seguridad y auditoría de fugas, hook de pánico sanitizado, [`SECURITY.md`](SECURITY.md), perfil `release` endurecido y empaquetado multiplataforma en [`.github/workflows/release.yml`](.github/workflows/release.yml) y [`scripts/package-release.ps1`](scripts/package-release.ps1) / [`scripts/package-release.sh`](scripts/package-release.sh)). Las pruebas actuales deben ejecutarse exclusivamente con los archivos ficticios de [`fixtures/sample.env`](fixtures/sample.env). No utilizar con credenciales reales hasta completar la validación manual en entorno real entre redes distintas y una auditoría externa independiente (ver [`SECURITY.md`](SECURITY.md) y [`mvp-plan.md`](mvp-plan.md)).
 
 ## Estructura del workspace
 
@@ -12,14 +12,18 @@ El repositorio está organizado como un workspace Cargo 100% Rust:
 .
 ├── Cargo.toml
 ├── PROTOCOL.md                 # Especificación normativa del protocolo MVP v1
+├── SECURITY.md                 # Modelo de amenazas, garantías, hardening y advertencia pre-auditoría
 ├── mvp-plan.md                 # Plan por fases y decisiones de arquitectura
 ├── deploy/
 │   └── relay/                  # Stack de autoalojamiento Docker + NGINX TLS/WSS (Dockerfile, nginx.conf, docker-compose.yml, README.md)
-├── fixtures/                   # Archivos .env ficticios para pruebas (Fase 2/5)
+├── fixtures/                   # Archivos .env ficticios para pruebas (Fase 2/5/6)
 │   ├── sample.env
 │   └── sample-conflict.env
+├── scripts/                    # Scripts locales de empaquetado release (Windows / macOS / Linux)
+│   ├── package-release.ps1
+│   └── package-release.sh
 └── crates/
-    ├── envdrop-core/           # Límites, protocolo, invite, crypto (SPAKE2/HKDF/SAS/XChaCha20-Poly1305), transfer, policy, env_parser, scanner, package, git_protect, merge y safe_write
+    ├── envdrop-core/           # Límites, protocolo, invite, crypto (SPAKE2/HKDF/SAS/XChaCha20-Poly1305), transfer, policy, logging, env_parser, scanner, package, git_protect, merge y safe_write
     ├── envdrop-app/            # GUI nativa (egui / eframe 0.38.0 + glow + rfd), QR offline (qr.rs), session_worker, verificación SAS y flujo receptor (Git Protection, Smart ENV Merge y doble autorización)
     └── envdrop-relay/          # Relay WSS efímero en memoria (/ws, /health) sin persistencia en disco
 ```
@@ -56,3 +60,29 @@ cargo run -p envdrop-app
 # Iniciar el servidor relay WebSocket efímero
 cargo run -p envdrop-relay
 ```
+
+## Seguridad y empaquetado MVP (Fase 6)
+
+Consulta [`SECURITY.md`](SECURITY.md) para el modelo de amenazas, advertencias pre-auditoría y checklist de validación, y [`deploy/relay/README.md`](deploy/relay/README.md) para desplegar y auditar `envdrop-relay` detrás de NGINX TLS/WSS.
+
+```bash
+# Ejecutar las suites automatizadas de seguridad (modelo de amenazas y auditoría de fugas)
+cargo test -p envdrop-core --test security_suite
+cargo test -p envdrop-relay --test security_relay_suite
+```
+
+### Empaquetado de binarios (`release`)
+
+El perfil `[profile.release]` en [`Cargo.toml`](Cargo.toml) aplica `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` y `panic = "abort"`:
+
+```powershell
+# Windows (genera dist/envdrop-<version>-windows-x86_64.zip y SHA256SUMS.txt)
+./scripts/package-release.ps1
+```
+
+```bash
+# macOS / Linux (genera dist/envdrop-<version>-<os>-<arch>.tar.gz y SHA256SUMS.txt)
+./scripts/package-release.sh
+```
+
+Para publicar *prereleases* multiplataforma (`linux-x86_64`, `macos-aarch64`, `windows-x86_64` + `SHA256SUMS.txt` combinado) mediante GitHub Actions, revisa [`.github/workflows/release.yml`](.github/workflows/release.yml) (activado por etiquetas `v*` o ejecución manual `workflow_dispatch`).

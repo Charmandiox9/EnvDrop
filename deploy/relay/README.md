@@ -66,3 +66,36 @@ docker compose down
 - **Salas únicamente en memoria:** las sesiones existen exclusivamente en RAM durante su TTL (`300 s` por defecto) y desaparecen por completo al cerrarse o reiniciar el contenedor.
 - **Sin logs de acceso en NGINX:** `access_log off` está configurado de forma global y explícita en `/ws` y `/health` para evitar registrar direcciones IP de clientes, rutas o marcas de tiempo.
 - **Relay ciego al contenido:** conforme a `PROTOCOL.md`, el relay nunca recibe códigos de invitación, claves derivadas ni secretos en claro; únicamente retransmite sobres JSON cifrados de extremo a extremo.
+
+## Verificación en entorno real entre redes distintas
+
+Antes de utilizar el relay fuera de pruebas locales o etiquetar un release público, valida el stack completo con los datos ficticios de [`../../fixtures/sample.env`](../../fixtures/sample.env) siguiendo estos pasos:
+
+1. **Firewall, DNS y certificados TLS válidos:**
+   - Abre únicamente los puertos `80/tcp` (redirección HTTP -> HTTPS) y `443/tcp` (HTTPS/WSS) en el firewall/grupo de seguridad del servidor.
+   - Configura un registro DNS apuntando a la IP pública del servidor y genera certificados válidos mediante ACME / Let's Encrypt en `deploy/relay/certs/fullchain.pem` y `deploy/relay/certs/privkey.pem` con permisos restrictivos.
+
+2. **Despliegue del stack desde `deploy/relay/`:**
+   ```bash
+   cd deploy/relay
+   docker compose up -d --build
+   ```
+
+3. **Verificación TLS/HTTP del endpoint de salud:**
+   ```bash
+   curl -fsS https://<tu-dominio>/health
+   ```
+   Debe responder `200 OK` con un certificado TLS válido emitido para `<tu-dominio>` (sin requerir `-k`).
+
+4. **Prueba punta a punta entre dos redes distintas:**
+   - Ejecuta `envdrop-app` en dos equipos conectados a redes separadas (por ejemplo, uno en fibra/Wi-Fi corporativo o doméstico y otro en datos móviles / *hotspot*).
+   - Configura la URL `wss://<tu-dominio>/ws` en ambos clientes.
+   - En el emisor, carga [`../../fixtures/sample.env`](../../fixtures/sample.env), prepara el paquete e inicia la sesión E2EE.
+   - En el receptor, introduce el código de invitación, confirma visualmente la coincidencia del **SAS** en ambos equipos, selecciona un archivo destino para validar **Git Protection** y **Smart ENV Merge** (opcionalmente combinando sobre [`../../fixtures/sample-conflict.env`](../../fixtures/sample-conflict.env)), completa la **doble autorización** (receptor y luego emisor) y comprueba la escritura atómica con permisos restrictivos (`0600` en Unix / ACL de usuario en Windows).
+
+5. **Auditoría de logs del servidor:**
+   ```bash
+   cd deploy/relay
+   docker compose logs --tail=100
+   ```
+   Verifica que **no aparezcan** secretos, nombres de variables, rutas locales ni direcciones IP de clientes en los registros de NGINX (`access_log off`) ni en las trazas operativas de `envdrop-relay`. Consulta también [`../../SECURITY.md`](../../SECURITY.md) para el checklist pre-release completo.
