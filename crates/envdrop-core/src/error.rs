@@ -103,6 +103,18 @@ pub enum CoreError {
     #[error("sequence counter exhausted")]
     SequenceExhausted,
 
+    /// Destination file already exists when overwrite is disallowed.
+    #[error("destination file already exists")]
+    DestinationAlreadyExists,
+
+    /// Applying restrictive filesystem permissions to the staged file failed.
+    #[error("failed to apply restrictive file permissions")]
+    PermissionHardeningFailed,
+
+    /// Encrypted inner transfer message payload failed structural or policy validation.
+    #[error("invalid transfer payload")]
+    InvalidTransferPayload,
+
     /// Underlying filesystem I/O error.
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
