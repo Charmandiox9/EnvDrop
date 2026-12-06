@@ -61,6 +61,48 @@ pub enum CoreError {
     #[error("cannot prepare transfer package with zero selected variables")]
     EmptyTransferPackage,
 
+    /// Invitation code or URI failed format or length validation.
+    #[error("invalid invitation format")]
+    InvalidInvitation,
+
+    /// Cryptographic random number generation failed.
+    #[error("cryptographic randomness unavailable")]
+    RandomnessUnavailable,
+
+    /// SPAKE2 password-authenticated key exchange handshake failed.
+    #[error("PAKE handshake failed")]
+    PakeFailed,
+
+    /// Maximum number of PAKE authentication attempts was exceeded.
+    #[error("maximum PAKE authentication attempts ({max}) exceeded")]
+    PakeAttemptsExceeded { max: u8 },
+
+    /// Session key derivation via HKDF-SHA256 failed.
+    #[error("key derivation failed")]
+    KeyDerivationFailed,
+
+    /// Authenticated encryption failed or the secure channel is closed.
+    #[error("authenticated encryption failed")]
+    EncryptionFailed,
+
+    /// Authenticated decryption or key confirmation failed.
+    #[error("authenticated decryption failed")]
+    AuthenticationFailed,
+
+    /// Encrypted frame sequence number was replayed or received out of order.
+    #[error(
+        "replay or out-of-order frame detected (received seq {received}, last accepted {last_accepted})"
+    )]
+    ReplayDetected { received: u64, last_accepted: u64 },
+
+    /// Encrypted wire frame encoding or field lengths are invalid.
+    #[error("invalid encrypted frame encoding")]
+    InvalidFrameEncoding,
+
+    /// Encrypted frame sequence counter reached its maximum value.
+    #[error("sequence counter exhausted")]
+    SequenceExhausted,
+
     /// Underlying filesystem I/O error.
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
