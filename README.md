@@ -2,7 +2,7 @@
 
 Aplicación multiplataforma **local-first** y **100% Rust** para compartir variables de entorno (`.env`) y secretos entre desarrolladores con cifrado de extremo a extremo (E2EE) sobre un relay WebSocket efímero sin persistencia.
 
-> **Estado actual:** Fase 0 y Fase 1 completadas (base del workspace, especificación de protocolo y superficie mínima en `egui` / `eframe`). Las pruebas iniciales deben ejecutarse exclusivamente con los archivos ficticios de [`fixtures/`](fixtures/sample.env). No utilizar con credenciales reales hasta completar las fases de E2EE y auditoría de seguridad descritas en [`mvp-plan.md`](mvp-plan.md).
+> **Estado actual:** Fases 0, 1 y 2 completadas (base 100% Rust, parser `.env` estático, Secret Scanner local heurístico, filtrado con valores ocultos por defecto y `TransferPackage` en memoria). Las pruebas iniciales deben ejecutarse exclusivamente con los archivos ficticios de [`fixtures/`](fixtures/sample.env). No utilizar con credenciales reales hasta completar las fases de E2EE y auditoría de seguridad descritas en [`mvp-plan.md`](mvp-plan.md).
 
 ## Estructura del workspace
 
@@ -17,8 +17,8 @@ El repositorio está organizado como un workspace Cargo 100% Rust:
 │   ├── sample.env
 │   └── sample-conflict.env
 └── crates/
-    ├── envdrop-core/           # Límites, WireEnvelope/WirePayload, máquina de estados, parser .env, merge y crypto
-    ├── envdrop-app/            # GUI nativa (egui / eframe 0.38.0 + glow + rfd) sin WebView ni JS
+    ├── envdrop-core/           # Límites, protocolo, policy (lectura acotada), env_parser, scanner y package
+    ├── envdrop-app/            # GUI nativa (egui / eframe 0.38.0 + glow + rfd) con revisión del emisor y valores ocultos
     └── envdrop-relay/          # Relay WSS efímero en memoria sin persistencia en disco
 ```
 

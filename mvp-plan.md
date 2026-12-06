@@ -35,18 +35,19 @@ Plan por fases basado en la arquitectura y requisitos definidos en `secret-shari
   - [x] Workspace compilando limpio (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
   - [x] Ventana funcional de `envdrop-app` sin WebView, JS ni IPC, y pruebas base pasando en `envdrop-core`.
 
-## Fase 2: Lectura local, parser de `.env` y selección de variables
+## Fase 2: Lectura local, parser de `.env` y selección de variables [Completada]
 
 **Objetivo:** permitir que el emisor cargue y seleccione qué compartir sin exponer valores por accidente.
 
 - **Tareas:**
-  1. Implementar en `crates/envdrop-core` un parser seguro de archivos `.env` (sin evaluación ni ejecución de código; soporte para comillas, multilínea básica, comentarios y límites de `PROTOCOL.md`).
-  2. Construir la interfaz del **Emisor** en `crates/envdrop-app`:
-     - Selector nativo (`rfd`) de archivo `.env` o entrada manual de variables.
-     - Valores ocultos por defecto (`••••••`) con botón explícito para previsualizar uno a uno.
-     - Checkboxes por variable para excluir secretos sensibles (ej. enviar `DUMMY_DATABASE_URL` y `DEMO_JWT_SECRET`, excluir `DEMO_EXCLUDED_KEY`).
-  3. Integrar **Secret Scanner** local básico: advertir si se detectan claves privadas PEM o patrones de alto riesgo antes de iniciar sesión.
-- **Criterio de terminado (DoD):** el emisor puede cargar un `.env`, filtrar variables con valores ocultos y generar un paquete en memoria listo para enviar.
+  1. [x] Implementar lectura local acotada en `crates/envdrop-core` (`policy::AuthorizedPath::read_to_string_bounded`, con revalidación de *symlinks*, tipo regular y límite `MAX_ENV_FILE_BYTES`) y parser estático de archivos `.env` en `env_parser` (`parse_env_str` / `parse_env_file`, sin evaluación ni ejecución de código, con soporte para `export`, comillas simples/dobles, multilínea básica, comentarios y advertencias de claves duplicadas bajo los límites de `PROTOCOL.md`).
+  2. [x] Construir la interfaz del **Emisor** en `crates/envdrop-app` (`app.rs` y `state.rs`):
+     - Selector nativo (`rfd`) de archivo `.env` autorizado o entrada manual de variables en memoria.
+     - Valores ocultos por defecto (`••••••`) con botón explícito para previsualizar uno a uno sin copiar al portapapeles.
+     - Checkboxes por variable (y selección masiva) para excluir secretos sensibles (ej. enviar `DUMMY_DATABASE_URL` y `DEMO_JWT_SECRET`, excluir `DEMO_EXCLUDED_KEY`).
+  3. [x] Integrar **Secret Scanner** local heurístico en `scanner` (`scan_entries`, `ScanFinding`, `RiskLevel`) y ensamblado validado en `package` (`TransferPackage`): advertir sobre claves privadas PEM o patrones de alto riesgo sin filtrar subcadenas secretas y preparar el paquete en memoria.
+- **Criterio de terminado (DoD):**
+  - [x] El emisor puede cargar un `.env` de forma acotada mediante `policy` + `env_parser`, revisar hallazgos de `scanner`, filtrar variables con valores ocultos en `envdrop-app` y generar un `TransferPackage` en memoria listo para enviar.
 
 ## Fase 3: Relay WSS efímero y sesiones temporales
 
