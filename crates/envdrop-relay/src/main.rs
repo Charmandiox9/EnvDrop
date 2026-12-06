@@ -1,13 +1,14 @@
 //! Binary entry point for the EnvDrop ephemeral blind WebSocket relay.
 
 use envdrop_core::limits::PROTOCOL_VERSION;
-use envdrop_core::logging::init_safe_logging;
+use envdrop_core::logging::{init_safe_logging, install_safe_panic_hook};
 use envdrop_relay::bind_and_serve;
 use envdrop_relay::config::RelayConfig;
 
 #[tokio::main]
 async fn main() {
     init_safe_logging("info");
+    install_safe_panic_hook();
 
     let config = RelayConfig::from_env();
     tracing::info!(

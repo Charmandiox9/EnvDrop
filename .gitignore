@@ -1,9 +1,11 @@
 /target
+/dist
 *.local
 .env
 .env.*
 !.env.example
 !fixtures/*.env
+deploy/relay/certs/
 
 # OS and IDE files
 .DS_Store

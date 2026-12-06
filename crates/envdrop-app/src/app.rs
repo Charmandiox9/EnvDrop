@@ -1190,6 +1190,15 @@ fn render_protocol_limits_card(ui: &mut egui::Ui) {
                 limit_row(ui, "Máx. intentos PAKE", MAX_PAKE_ATTEMPTS.to_string());
                 limit_row(ui, "Máx. variables", MAX_VARIABLES.to_string());
             });
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "MVP v0.1.0 sin auditoría criptográfica externa — validar primero con fixtures ficticios.",
+            )
+            .small()
+            .color(WARN_FG),
+        );
     });
 }
 
@@ -1219,9 +1228,10 @@ mod tests {
     use envdrop_core::merge::{ConflictResolution, MergeMode};
     use envdrop_core::policy::AuthorizedPath;
     use envdrop_core::protocol::{SessionRole, SessionState};
+    use envdrop_core::secret::{SecretEntry, SecretString};
 
     use crate::qr::QrMatrix;
-    use crate::session_worker::{SessionController, validate_relay_url};
+    use crate::session_worker::{SessionController, SessionEvent, validate_relay_url};
 
     use super::*;
 
@@ -1744,5 +1754,68 @@ mod tests {
         assert!(state.active_session.is_none());
         assert!(state.entries.is_empty());
         assert!(state.prepared_package.is_none());
+    }
+
+    #[test]
+    fn session_event_and_app_state_leak_audit() {
+        let canary_secret = "CANARY_APP_SECRET_776655";
+        let canary_passphrase = "CANARYPASS7766";
+        let canary_dir_segment = "envdrop_canary_app_parent_dir";
+
+        let bundle_event = SessionEvent::BundleReceived {
+            entries: vec![SecretEntry {
+                key: String::from("API_SECRET"),
+                value: SecretString::new(canary_secret),
+                selected: true,
+            }],
+        };
+        let bundle_debug = format!("{bundle_event:?}");
+        assert!(!bundle_debug.contains(canary_secret));
+        assert!(!bundle_debug.contains(canary_passphrase));
+
+        let invite = InviteCode::from_parts(
+            String::from("0123456789abcdef0123456789abcdef"),
+            canary_passphrase,
+        )
+        .expect("valid canary invite");
+        let invite_event = SessionEvent::InviteReady {
+            invite: invite.clone(),
+            ttl_secs: 300,
+        };
+        let invite_debug = format!("{invite_event:?}");
+        assert!(!invite_debug.contains(canary_secret));
+        assert!(!invite_debug.contains(canary_passphrase));
+
+        let temp_dir = create_temp_test_dir(canary_dir_segment);
+        let source_path = temp_dir.join(".env");
+        fs::write(&source_path, format!("SOURCE_KEY={canary_secret}\n"))
+            .expect("should write canary source .env");
+        let dest_path = temp_dir.join(".env.local");
+
+        let mut state = AppState::default();
+        state.selected_source = Some(
+            AuthorizedPath::authorize_existing_file(source_path)
+                .expect("should authorize canary source"),
+        );
+        state.selected_destination = Some(
+            AuthorizedPath::authorize_destination_file(dest_path)
+                .expect("should authorize canary destination"),
+        );
+        state.manual_value_draft = String::from(canary_secret);
+        state.invite_code_draft = String::from(canary_secret);
+        state.active_invite = Some(invite);
+        state.existing_destination_entries = vec![SecretEntry {
+            key: String::from("EXISTING_KEY"),
+            value: SecretString::new(canary_secret),
+            selected: true,
+        }];
+
+        let state_debug = format!("{state:?}");
+        assert!(!state_debug.contains(canary_secret));
+        assert!(!state_debug.contains(canary_passphrase));
+        assert!(!state_debug.contains(canary_dir_segment));
+
+        drop(state);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
