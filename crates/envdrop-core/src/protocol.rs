@@ -5,7 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::limits::{MAX_KEY_LEN, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION};
+use crate::limits::{MAX_KEY_LEN, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION, SESSION_ID_BYTES};
 
 /// Role of a participant within a peer-to-peer transfer session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +140,17 @@ pub fn validate_envelope(envelope: &WireEnvelope, raw_byte_len: usize) -> Result
     Ok(())
 }
 
+/// Validates that a session identifier consists of `SESSION_ID_BYTES * 2` ASCII hex digits.
+pub fn validate_session_id(session_id: &str) -> Result<(), CoreError> {
+    if session_id.len() != SESSION_ID_BYTES * 2
+        || !session_id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CoreError::InvalidSessionId);
+    }
+
+    Ok(())
+}
+
 /// Validates an environment variable key name.
 ///
 /// Keys must be non-empty, at most [`MAX_KEY_LEN`] bytes, begin with an ASCII
@@ -177,9 +188,10 @@ pub fn validate_key_name(key: &str) -> Result<(), CoreError> {
 mod tests {
     use super::{
         SessionRole, SessionState, WireEnvelope, WirePayload, validate_envelope, validate_key_name,
+        validate_session_id,
     };
     use crate::error::CoreError;
-    use crate::limits::{MAX_KEY_LEN, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION};
+    use crate::limits::{MAX_KEY_LEN, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION, SESSION_ID_BYTES};
 
     #[test]
     fn wire_envelope_serde_roundtrip() {
@@ -300,5 +312,30 @@ mod tests {
             serde_json::to_string(&SessionRole::Sender).expect("serialize role"),
             "\"sender\""
         );
+    }
+
+    #[test]
+    fn validate_session_id_accepts_32_hex_and_rejects_invalid() {
+        let valid_lower = "0123456789abcdef0123456789abcdef";
+        let valid_upper = "0123456789ABCDEF0123456789ABCDEF";
+        assert_eq!(valid_lower.len(), SESSION_ID_BYTES * 2);
+        assert!(validate_session_id(valid_lower).is_ok());
+        assert!(validate_session_id(valid_upper).is_ok());
+
+        for invalid in [
+            "",
+            "0123456789abcdef",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789abcdef0123456789abcdeg",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            assert!(
+                matches!(
+                    validate_session_id(invalid),
+                    Err(CoreError::InvalidSessionId)
+                ),
+                "expected session id '{invalid}' to be rejected"
+            );
+        }
     }
 }

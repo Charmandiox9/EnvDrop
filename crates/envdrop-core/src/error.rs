@@ -17,6 +17,10 @@ pub enum CoreError {
     #[error("invalid encrypted frame sequence number {seq}")]
     InvalidSequenceNumber { seq: u64 },
 
+    /// Session identifier does not match the expected 32-character hex format.
+    #[error("invalid session identifier format")]
+    InvalidSessionId,
+
     /// Environment variable key violates format or length constraints.
     #[error("invalid environment variable key: {0}")]
     InvalidKeyName(&'static str),
