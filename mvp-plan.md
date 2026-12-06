@@ -1,0 +1,118 @@
+# Plan de trabajo MVP
+
+Plan por fases basado en la arquitectura y requisitos definidos en `secret-sharing.md` y formalizados en `PROTOCOL.md`. El alcance del MVP cubre transferencia E2EE a través de un relay WSS sin persistencia con una arquitectura **100% Rust**, dejando P2P/TURN para una fase posterior.
+
+## Fase 0: Definiciones técnicas y estructura base [Completada]
+
+**Objetivo:** cerrar las decisiones pendientes antes de escribir código de producto.
+
+- **Decisiones de diseño (cerradas):**
+  - **Protocolo de emparejamiento y E2EE:** **SPAKE2 sobre Ed25519** (RFC 9382) para invitación corta de un solo uso, derivación de subclaves con **HKDF-SHA256** (`envdrop-v1-tx-sender`, `envdrop-v1-tx-receiver`, `envdrop-v1-sas`), confirmación visual mediante **SAS de 6 dígitos/palabras** y cifrado autenticado **XChaCha20-Poly1305** con nonces de 24 bytes, AAD contextual y secuencia monotónica (`seq >= 1`).
+  - **Formato de mensajes sobre WebSocket:** `WireEnvelope` JSON (`version`, `session_id`, `payload` etiquetado por `"type"` en `snake_case`), especificado en [`PROTOCOL.md`](PROTOCOL.md).
+  - **Límites del MVP (`envdrop-core::limits`):** `PROTOCOL_VERSION = 1`, `SESSION_TTL_SECS = 300`, `MAX_PAYLOAD_BYTES = 262144`, `MAX_PAKE_ATTEMPTS = 5`, `MAX_VARIABLES = 512`, `MAX_KEY_LEN = 256`, `MAX_VALUE_LEN = 65536`, `SESSION_ID_BYTES = 16` y `MAX_ENV_FILE_BYTES = 262144`.
+  - **Selección de stack GUI (`egui` / `eframe 0.38.0` vs `gpui` vs Tauri):**
+    - Se eligió **`egui` (`eframe 0.38.0` con backend `glow` y diálogos nativos `rfd`)** frente a **Tauri + React** porque un binario nativo 100% Rust elimina por completo el WebView, JavaScript, npm, vectores XSS y la superficie de ataque del puente IPC, además de permitir deshabilitar en tiempo de compilación las features `clipboard`, `persistence` y `links`.
+    - Se eligió frente a **`gpui` (`0.2.2`)** porque `gpui` es más reciente y arrastra una pila gráfica independiente pesada, mientras que `eframe 0.38.0` ofrece un despliegue multiplataforma ligero, maduro y predecible para una herramienta utilitaria de seguridad.
+- **Estructura del workspace Cargo:**
+  - `crates/envdrop-core` (Rust): constantes de protocolo, tipos `WireEnvelope`/`WirePayload`, máquina de estados, parser `.env`, merge, validaciones de ruta/Git, criptografía y cliente de protocolo.
+  - `crates/envdrop-app` (Rust, `eframe 0.38.0` + `glow` + `rfd`): interfaz de escritorio nativa 100% Rust con superficie mínima.
+  - `crates/envdrop-relay` (Rust): servidor WebSocket efímero sin persistencia.
+- **Criterio de terminado (DoD):**
+  - [x] Documento [`PROTOCOL.md`](PROTOCOL.md) alineado 1:1 con `envdrop-core`.
+  - [x] Workspace Cargo inicializado con `rustfmt` / `clippy` estrictos y verificación en CI/comandos locales.
+  - [x] Juego de archivos `.env` ficticios para pruebas en [`fixtures/sample.env`](fixtures/sample.env) y [`fixtures/sample-conflict.env`](fixtures/sample-conflict.env).
+
+## Fase 1: Base 100% Rust (`egui` / `eframe`) y superficie mínima [Completada]
+
+**Objetivo:** levantar la aplicación de escritorio en Rust puro con superficie de ataque mínima y sin dependencias web.
+
+- **Tareas:**
+  1. [x] Inicializar el workspace Cargo conectado a `crates/envdrop-core`, `crates/envdrop-app` (`eframe 0.38.0` con `glow`) y `crates/envdrop-relay`.
+  2. [x] Deshabilitar en tiempo de compilación las capacidades innecesarias de GUI (`clipboard`, `persistence`, `links`) y evitar cualquier acceso de red o contenido remoto en la UI.
+  3. [x] Restringir la selección de rutas de archivos locales exclusivamente a diálogos nativos iniciados por el usuario mediante `rfd` (sin acceso arbitrario en segundo plano).
+  4. [x] Aplicar política de higiene estricta: `#![forbid(unsafe_code)]`, prohibición de `println!`/`eprintln!`/`dbg!` y redacción obligatoria para que ningún secreto ni ruta local aparezca en logs, errores o implementaciones `Debug`.
+- **Criterio de terminado (DoD):**
+  - [x] Workspace compilando limpio (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
+  - [x] Ventana funcional de `envdrop-app` sin WebView, JS ni IPC, y pruebas base pasando en `envdrop-core`.
+
+## Fase 2: Lectura local, parser de `.env` y selección de variables
+
+**Objetivo:** permitir que el emisor cargue y seleccione qué compartir sin exponer valores por accidente.
+
+- **Tareas:**
+  1. Implementar en `crates/envdrop-core` un parser seguro de archivos `.env` (sin evaluación ni ejecución de código; soporte para comillas, multilínea básica, comentarios y límites de `PROTOCOL.md`).
+  2. Construir la interfaz del **Emisor** en `crates/envdrop-app`:
+     - Selector nativo (`rfd`) de archivo `.env` o entrada manual de variables.
+     - Valores ocultos por defecto (`••••••`) con botón explícito para previsualizar uno a uno.
+     - Checkboxes por variable para excluir secretos sensibles (ej. enviar `DUMMY_DATABASE_URL` y `DEMO_JWT_SECRET`, excluir `DEMO_EXCLUDED_KEY`).
+  3. Integrar **Secret Scanner** local básico: advertir si se detectan claves privadas PEM o patrones de alto riesgo antes de iniciar sesión.
+- **Criterio de terminado (DoD):** el emisor puede cargar un `.env`, filtrar variables con valores ocultos y generar un paquete en memoria listo para enviar.
+
+## Fase 3: Relay WSS efímero y sesiones temporales
+
+**Objetivo:** crear el servidor de señalización/retransmisión sin estado persistente.
+
+- **Tareas:**
+  1. Implementar servidor WebSocket en `crates/envdrop-relay` (Rust) con salas temporales identificadas por un `session_id` aleatorio de alta entropía (`SESSION_ID_BYTES = 16`).
+  2. Reglas de sala:
+     - Máximo 2 participantes (emisor y receptor).
+     - TTL automático en memoria (`SESSION_TTL_SECS = 300`, o Redis con TTL si se requiere multi-instancia) que destruye la sala al expirar o desconectarse.
+     - Sin persistencia en disco, sin backups y sin logging de payloads.
+  3. Protecciones de red y abuso:
+     - Rate limiting por IP y por sesión.
+     - Límite estricto de tamaño de mensaje (`MAX_PAYLOAD_BYTES = 262144`) y duración máxima de conexión.
+  4. Empaquetar `crates/envdrop-relay` con `Dockerfile` y configuración de ejemplo para **NGINX + TLS (WSS)**.
+- **Criterio de terminado (DoD):** dos clientes locales pueden conectarse por WSS a una sala temporal, intercambiar frames opacos y la sala se destruye al finalizar o expirar el TTL.
+
+## Fase 4: Emparejamiento autenticado (PAKE) y canal E2EE
+
+**Objetivo:** garantizar confidencialidad, integridad y autenticidad de extremo a extremo sin confiar en el relay.
+
+- **Tareas:**
+  1. Implementar generación de invitación de un solo uso (código corto legible + QR opcional) en el emisor.
+  2. Implementar el handshake **SPAKE2** entre emisor y receptor sobre el relay WSS:
+     - Bloquear e invalidar la sesión tras `MAX_PAKE_ATTEMPTS = 5` intentos fallidos para frenar fuerza bruta.
+     - Derivar claves de cifrado de sesión mediante HKDF-SHA256 (`envdrop-v1-tx-sender`, `envdrop-v1-tx-receiver`, `envdrop-v1-sas`) y un **SAS de 6 dígitos/palabras** que ambos usuarios comparen visualmente antes de autorizar el envío.
+  3. Implementar la capa de transporte cifrado (**XChaCha20-Poly1305**):
+     - Nonces únicos de 24 bytes por mensaje, AAD `(version || session_id || seq || direction)` y contador de secuencia monotónico (`seq >= 1`) para protección antirreplay.
+  4. Manejar errores de autenticación y cierre limpio de sesión con limpieza de claves temporales en memoria (`zeroize`).
+- **Criterio de terminado (DoD):** ambos dispositivos establecen un canal E2EE verificado por SAS; el relay solo ve ciphertext y cualquier manipulación o código incorrecto aborta la sesión.
+
+## Fase 5: Recepción, Smart ENV Merge, Git Protection y escritura segura
+
+**Objetivo:** completar el flujo del receptor de forma segura en el sistema de archivos local.
+
+- **Tareas:**
+  1. **Fase de manifiesto:** una vez establecido el canal E2EE y verificado el SAS, el emisor envía solo los *nombres* de las variables; el receptor los visualiza y selecciona localmente la ruta destino mediante diálogo nativo `rfd` (ej. `~/proyectos/backend/.env.local`).
+  2. **Git Protection:** antes de escribir, verificar localmente si la ruta destino está dentro de un repositorio Git y si está rastreada o no cubierta por `.gitignore`, mostrando una advertencia clara.
+  3. **Smart ENV Merge:**
+     - Modos: **Crear**, **Combinar** (conservar variables locales no incluidas y resolver conflictos) o **Reemplazar**.
+     - Mostrar conflictos por nombre de clave sin revelar valores innecesariamente.
+  4. **Doble autorización:** confirmación final de receptor y emisor para transferir los valores cifrados.
+  5. **Escritura segura en `crates/envdrop-core`:**
+     - Validar contra *path traversal* y rechazar *symlinks* en el destino.
+     - Escritura atómica (archivo temporal en el mismo directorio + rename).
+     - Aplicar permisos restrictivos (`0600` en Unix / ACL restringida al usuario actual en Windows).
+     - Limpiar buffers sensibles en memoria (`zeroize`) y cerrar la sesión.
+- **Criterio de terminado (DoD):** flujo completo punta a punta funcionando con archivos `.env` ficticios entre dos máquinas en redes distintas.
+
+## Fase 6: Pruebas de seguridad, hardening y empaquetado MVP
+
+**Objetivo:** validar el modelo de amenazas antes de usar secretos reales.
+
+- **Tareas:**
+  1. **Suite de pruebas de seguridad automatizadas:**
+     - Fuerza bruta en PAKE (verifica bloqueo tras `MAX_PAKE_ATTEMPTS = 5` intentos).
+     - Replay attack y alteración de ciphertext/AAD.
+     - Prevención de *path traversal* y *symlink attacks* al escribir.
+     - Verificación de permisos `0600`/ACL en archivos creados.
+  2. **Auditoría de fugas:** revisar logs de cliente, relay y crash reports para asegurar cero exposición de secretos o rutas locales en el servidor.
+  3. **Prueba en entorno real:** desplegar `crates/envdrop-relay` con Docker + NGINX + TLS y probar entre redes distintas.
+  4. **Empaquetado:** generar binarios e instaladores nativos en Rust para Windows, macOS y Linux y documentar guía de *self-hosting* del relay.
+- **Criterio de terminado (DoD):** todas las pruebas pasan, flujo E2EE validado en redes separadas y release MVP etiquetado con advertencia clara mientras no cuente con auditoría externa.
+
+## Post-MVP (Siguientes iteraciones)
+
+- **Fase 7 (P2P):** WebRTC Data Channels con STUN/TURN (documentando el *trade-off* de exposición de IP entre pares).
+- **CLI nativo:** `envdrop send` / `envdrop receive` reutilizando `crates/envdrop-core` (sin exponer secretos en argumentos de línea de comandos ni historial).
+- **Audit Log local opcional:** historial sin valores secretos.

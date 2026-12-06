@@ -1,0 +1,12 @@
+/target
+*.local
+.env
+.env.*
+!.env.example
+!fixtures/*.env
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

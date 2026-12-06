@@ -1,1 +1,53 @@
-# KeyNexus
+# EnvDrop
+
+Aplicación multiplataforma **local-first** y **100% Rust** para compartir variables de entorno (`.env`) y secretos entre desarrolladores con cifrado de extremo a extremo (E2EE) sobre un relay WebSocket efímero sin persistencia.
+
+> **Estado actual:** Fase 0 y Fase 1 completadas (base del workspace, especificación de protocolo y superficie mínima en `egui` / `eframe`). Las pruebas iniciales deben ejecutarse exclusivamente con los archivos ficticios de [`fixtures/`](fixtures/sample.env). No utilizar con credenciales reales hasta completar las fases de E2EE y auditoría de seguridad descritas en [`mvp-plan.md`](mvp-plan.md).
+
+## Estructura del workspace
+
+El repositorio está organizado como un workspace Cargo 100% Rust:
+
+```text
+.
+├── Cargo.toml
+├── PROTOCOL.md                 # Especificación normativa del protocolo MVP v1
+├── mvp-plan.md                 # Plan por fases y decisiones de arquitectura
+├── fixtures/                   # Archivos .env ficticios para pruebas (Fase 2/5)
+│   ├── sample.env
+│   └── sample-conflict.env
+└── crates/
+    ├── envdrop-core/           # Límites, WireEnvelope/WirePayload, máquina de estados, parser .env, merge y crypto
+    ├── envdrop-app/            # GUI nativa (egui / eframe 0.38.0 + glow + rfd) sin WebView ni JS
+    └── envdrop-relay/          # Relay WSS efímero en memoria sin persistencia en disco
+```
+
+### Por qué 100% Rust (`egui` / `eframe 0.38.0`)
+
+- **Cero WebView y cero JS:** elimina navegadores embebidos, dependencias `npm`, vectores XSS y puentes IPC entre frontend y backend.
+- **Superficie mínima en compilación:** `eframe 0.38.0` con backend `glow` permite deshabilitar explícitamente `clipboard`, `persistence` y `links` desde `Cargo.toml`.
+- **Acceso explícito a archivos:** la selección de archivos locales ocurre únicamente mediante diálogos nativos iniciados por el usuario (`rfd`).
+
+## Principios de seguridad
+
+1. **Cifrado de extremo a extremo autenticado:** emparejamiento SPAKE2 (Ed25519) desde invitación corta de un solo uso, derivación HKDF-SHA256, verificación visual mutua mediante SAS de 6 dígitos/palabras y cifrado XChaCha20-Poly1305 con AAD contextual y contador `seq >= 1` antirreplay (ver [`PROTOCOL.md`](PROTOCOL.md)).
+2. **Relay ciego y efímero:** `envdrop-relay` nunca recibe claves de descifrado, secretos en claro ni rutas locales de archivos, y destruye las salas al expirar su TTL (`300s`) o desconectarse.
+3. **Valores ocultos y doble autorización:** los valores permanecen enmascarados por defecto en la UI; tras verificar el SAS solo se intercambian nombres de variables (*manifiesto*) y los valores únicamente se transfieren después de que receptor y emisor autorizan la operación.
+4. **Cero fugas en logs y memoria:** prohibición de código `unsafe`, prohibición de `println!`/`eprintln!`/`dbg!`, redacción en `Debug`/errores y limpieza de buffers sensibles en memoria (`zeroize`).
+5. **Escritura local defensiva:** protección contra *path traversal* y *symlinks*, verificación de estado en Git (`.gitignore`), escritura atómica y permisos restrictivos (`0600` en Unix / ACL de usuario en Windows).
+
+## Comandos de desarrollo
+
+```bash
+# Verificar formato
+cargo fmt --all -- --check
+
+# Linter estricto sobre todo el workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Ejecutar suite de pruebas
+cargo test --workspace
+
+# Iniciar la aplicación de escritorio
+cargo run -p envdrop-app
+```
