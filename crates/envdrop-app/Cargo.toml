@@ -1,0 +1,15 @@
+[package]
+name = "envdrop-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = { workspace = true }
+envdrop-core = { workspace = true }
+rfd = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

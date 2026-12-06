@@ -1,0 +1,43 @@
+//! Error types for core protocol validation, key validation, and file policy enforcement.
+
+use thiserror::Error;
+
+/// Errors returned by `envdrop-core` validation and policy enforcement functions.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    /// Wire envelope version does not match the supported protocol version.
+    #[error("unsupported protocol version {found} (expected {expected})")]
+    UnsupportedProtocolVersion { found: u16, expected: u16 },
+
+    /// Wire payload exceeds the configured byte limit.
+    #[error("payload size {size} bytes exceeds maximum of {max} bytes")]
+    PayloadTooLarge { size: usize, max: usize },
+
+    /// Encrypted frame sequence number is invalid (for example, zero).
+    #[error("invalid encrypted frame sequence number {seq}")]
+    InvalidSequenceNumber { seq: u64 },
+
+    /// Environment variable key violates format or length constraints.
+    #[error("invalid environment variable key: {0}")]
+    InvalidKeyName(&'static str),
+
+    /// Path contains parent directory (`..`) traversal components.
+    #[error("path traversal component rejected")]
+    PathTraversalRejected,
+
+    /// Target or parent path is a symbolic link.
+    #[error("symbolic link path rejected")]
+    SymlinkRejected,
+
+    /// Target path is not a regular file or lacks a valid file name/parent directory.
+    #[error("non-regular file path rejected")]
+    NonRegularFileRejected,
+
+    /// File exceeds the maximum allowed byte size.
+    #[error("file size {size} bytes exceeds maximum of {max} bytes")]
+    FileTooLarge { size: u64, max: u64 },
+
+    /// Underlying filesystem I/O error.
+    #[error("filesystem I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
