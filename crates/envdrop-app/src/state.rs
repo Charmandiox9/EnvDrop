@@ -2,14 +2,22 @@
 
 use std::fmt;
 
+use eframe::egui;
+use envdrop_core::crypto::{PakeAttemptGuard, SasCode};
 use envdrop_core::env_parser::{ParseWarning, parse_env_file};
 use envdrop_core::error::CoreError;
-use envdrop_core::limits::{MAX_VALUE_LEN, MAX_VARIABLES};
+use envdrop_core::invite::InviteCode;
+use envdrop_core::limits::{MAX_PAKE_ATTEMPTS, MAX_VALUE_LEN, MAX_VARIABLES};
 use envdrop_core::package::TransferPackage;
 use envdrop_core::policy::AuthorizedPath;
 use envdrop_core::protocol::{SessionState, validate_key_name};
 use envdrop_core::scanner::{ScanFinding, scan_entries};
 use envdrop_core::secret::{SecretEntry, SecretString, zeroize_string};
+
+use crate::qr::QrMatrix;
+use crate::session_worker::{
+    DEFAULT_LOCAL_RELAY_URL, SessionCommand, SessionController, SessionEvent, validate_relay_url,
+};
 
 /// Modo operativo principal de la ventana de EnvDrop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +76,28 @@ pub struct AppState {
     pub manual_value_draft: String,
     /// Paquete en memoria preparado para iniciar sesión E2EE en fases posteriores.
     pub prepared_package: Option<TransferPackage>,
+    /// URL del servidor relay (`wss://` o `ws://localhost`).
+    pub relay_url: String,
+    /// Controlador de la sesión E2EE activa en segundo plano.
+    pub active_session: Option<SessionController>,
+    /// Invitación efímera generada por el emisor durante el emparejamiento.
+    pub active_invite: Option<InviteCode>,
+    /// Indica si el texto del código de invitación se muestra temporalmente (oculto por defecto).
+    pub show_invite_code: bool,
+    /// Indica si el código QR local se muestra en pantalla (oculto por defecto).
+    pub show_qr: bool,
+    /// Matriz QR generada localmente en memoria para la invitación activa.
+    pub qr_matrix: Option<QrMatrix>,
+    /// Código SAS derivado tras finalizar el intercambio PAKE y confirmación de clave.
+    pub active_sas: Option<SasCode>,
+    /// Indica si este extremo ya confirmó localmente el código SAS.
+    pub local_sas_confirmed: bool,
+    /// Indica si ambos pares confirmaron el SAS y el canal E2EE quedó autenticado.
+    pub sas_verified: bool,
+    /// Tiempo de vida reportado por el relay para la sala activa en segundos.
+    pub session_ttl_secs: Option<u64>,
+    /// Contador persistente en proceso de intentos PAKE fallidos.
+    pub pake_guard: PakeAttemptGuard,
     /// Mensaje de estado seguro para la barra inferior.
     pub status_message: String,
     /// Último error sanitizado de validación, análisis o autorización de ruta.
@@ -89,6 +119,17 @@ impl Default for AppState {
             manual_key_draft: String::new(),
             manual_value_draft: String::new(),
             prepared_package: None,
+            relay_url: String::from(DEFAULT_LOCAL_RELAY_URL),
+            active_session: None,
+            active_invite: None,
+            show_invite_code: false,
+            show_qr: false,
+            qr_matrix: None,
+            active_sas: None,
+            local_sas_confirmed: false,
+            sas_verified: false,
+            session_ttl_secs: None,
+            pake_guard: PakeAttemptGuard::new(MAX_PAKE_ATTEMPTS),
             status_message: String::from(
                 "Listo. Selecciona un archivo .env local para autorizar su lectura.",
             ),
@@ -120,6 +161,17 @@ impl fmt::Debug for AppState {
             .field("manual_key_draft", &self.manual_key_draft)
             .field("manual_value_draft", &"[REDACTED]")
             .field("prepared_package_ready", &self.prepared_package.is_some())
+            .field("relay_url", &self.relay_url)
+            .field("has_active_session", &self.active_session.is_some())
+            .field("has_active_invite", &self.active_invite.is_some())
+            .field("show_invite_code", &self.show_invite_code)
+            .field("show_qr", &self.show_qr)
+            .field("has_qr_matrix", &self.qr_matrix.is_some())
+            .field("active_sas", &self.active_sas)
+            .field("local_sas_confirmed", &self.local_sas_confirmed)
+            .field("sas_verified", &self.sas_verified)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("pake_failed_attempts", &self.pake_guard.failed_attempts())
             .field("status_message", &self.status_message)
             .field("last_error", &self.last_error)
             .finish()
@@ -128,6 +180,7 @@ impl fmt::Debug for AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        self.reset_pairing_state(true);
         zeroize_string(&mut self.invite_code_draft);
         zeroize_string(&mut self.manual_value_draft);
         self.clear_entries_buffers();
@@ -138,6 +191,7 @@ impl Drop for AppState {
 impl AppState {
     /// Limpia en memoria los borradores sensibles, entradas cargadas, paquetes y rutas autorizadas.
     pub fn clear_sensitive_state(&mut self) {
+        self.reset_pairing_state(true);
         zeroize_string(&mut self.invite_code_draft);
         zeroize_string(&mut self.manual_value_draft);
         self.manual_key_draft.clear();
@@ -158,9 +212,11 @@ impl AppState {
             return;
         }
 
+        self.reset_pairing_state(true);
         zeroize_string(&mut self.invite_code_draft);
         zeroize_string(&mut self.manual_value_draft);
         self.mode = mode;
+        self.session_state = SessionState::Idle;
         self.last_error = None;
         self.status_message = match mode {
             AppMode::Send => String::from("Modo Enviar activo. Ningún archivo ha sido leído aún."),
@@ -374,6 +430,217 @@ impl AppState {
                     .any(|item| item.entry.selected && item.entry.key == finding.key)
             })
             .collect()
+    }
+
+    /// Inicia el emparejamiento E2EE como emisor validando el paquete y la URL del relay.
+    pub fn start_sender_pairing(&mut self, ctx: Option<egui::Context>) {
+        if self.active_session.is_some() {
+            return;
+        }
+
+        if self.prepared_package.is_none() {
+            self.last_error = Some(String::from(
+                "Prepara primero el paquete en memoria antes de iniciar la sesión.",
+            ));
+            self.status_message = String::from("Falta preparar el paquete en memoria.");
+            return;
+        }
+
+        let validated_url = match validate_relay_url(&self.relay_url) {
+            Ok(url) => url,
+            Err(msg) => {
+                self.last_error = Some(String::from(msg));
+                self.status_message = String::from("URL de relay inválida.");
+                return;
+            }
+        };
+
+        self.relay_url = validated_url.clone();
+        self.reset_pairing_state(false);
+        self.active_session = Some(SessionController::start_sender(validated_url, ctx));
+        self.last_error = None;
+        self.status_message = String::from("Conectando al relay para crear sesión E2EE...");
+    }
+
+    /// Inicia el emparejamiento E2EE como receptor validando bloqueo PAKE, relay e invitación.
+    pub fn start_receiver_pairing(&mut self, ctx: Option<egui::Context>) {
+        if self.active_session.is_some() {
+            return;
+        }
+
+        if self.pake_guard.is_locked() {
+            zeroize_string(&mut self.invite_code_draft);
+            self.last_error = Some(String::from(
+                "Demasiados intentos PAKE fallidos. Sesión bloqueada por seguridad.",
+            ));
+            self.status_message = String::from("Bloqueado por límite de intentos PAKE.");
+            return;
+        }
+
+        let validated_url = match validate_relay_url(&self.relay_url) {
+            Ok(url) => url,
+            Err(msg) => {
+                self.last_error = Some(String::from(msg));
+                self.status_message = String::from("URL de relay inválida.");
+                return;
+            }
+        };
+
+        let parse_result = InviteCode::parse(&self.invite_code_draft);
+        zeroize_string(&mut self.invite_code_draft);
+        let invite = match parse_result {
+            Ok(invite) => invite,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                self.status_message = String::from("Código de invitación inválido.");
+                return;
+            }
+        };
+
+        self.relay_url = validated_url.clone();
+        self.reset_pairing_state(false);
+        self.active_session = Some(SessionController::start_receiver(
+            validated_url,
+            invite,
+            ctx,
+        ));
+        self.last_error = None;
+        self.status_message = String::from("Conectando al relay y verificando invitación...");
+    }
+
+    /// Registra la confirmación local del código SAS y la envía por el canal cifrado.
+    pub fn confirm_sas(&mut self) {
+        if let Some(controller) = &self.active_session
+            && self.active_sas.is_some()
+            && !self.local_sas_confirmed
+        {
+            self.local_sas_confirmed = true;
+            controller.send_command(SessionCommand::ConfirmSas);
+            self.last_error = None;
+            self.status_message =
+                String::from("Confirmación SAS enviada; esperando confirmación del par...");
+        }
+    }
+
+    /// Rechaza la verificación SAS y aborta inmediatamente la sesión activa.
+    pub fn reject_sas(&mut self) {
+        if let Some(controller) = self.active_session.take() {
+            controller.send_command(SessionCommand::RejectSas);
+        }
+        self.reset_pairing_state(false);
+        self.session_state = SessionState::Closed;
+        self.last_error = Some(String::from(
+            "Verificación SAS rechazada: los códigos no coincidían. Sesión abortada.",
+        ));
+        self.status_message = String::from("Sesión abortada por discrepancia en SAS.");
+    }
+
+    /// Cancela la sesión E2EE activa y limpia los datos efímeros de emparejamiento.
+    pub fn cancel_pairing(&mut self) {
+        self.reset_pairing_state(true);
+        self.session_state = SessionState::Closed;
+        self.last_error = None;
+        self.status_message = String::from("Sesión E2EE cancelada.");
+    }
+
+    /// Drena eventos del trabajador WebSocket sin bloquear el hilo de interfaz.
+    pub fn poll_session_events(&mut self) {
+        while let Some(event) = self
+            .active_session
+            .as_ref()
+            .and_then(SessionController::try_recv_event)
+        {
+            match event {
+                SessionEvent::StateChanged(new_state) => {
+                    self.session_state = new_state;
+                }
+                SessionEvent::InviteReady { invite, ttl_secs } => {
+                    {
+                        let qr_uri = invite.to_qr_uri();
+                        self.qr_matrix = QrMatrix::encode(qr_uri.expose_secret());
+                    }
+                    self.active_invite = Some(invite);
+                    self.session_ttl_secs = Some(ttl_secs);
+                    self.show_invite_code = false;
+                    self.show_qr = false;
+                    self.last_error = None;
+                    self.status_message = String::from(
+                        "Invitación E2EE generada. Compártela por un canal distinto y espera al receptor.",
+                    );
+                }
+                SessionEvent::SasReady { sas } => {
+                    if let Some(mut invite) = self.active_invite.take() {
+                        invite.clear();
+                    }
+                    if let Some(mut qr) = self.qr_matrix.take() {
+                        qr.clear();
+                    }
+                    self.show_invite_code = false;
+                    self.show_qr = false;
+                    self.active_sas = Some(sas);
+                    self.local_sas_confirmed = false;
+                    self.sas_verified = false;
+                    self.last_error = None;
+                    self.status_message = String::from(
+                        "Verifica fuera de banda que ambos códigos SAS coincidan exactamente.",
+                    );
+                }
+                SessionEvent::ChannelVerified => {
+                    self.pake_guard.reset();
+                    self.sas_verified = true;
+                    self.last_error = None;
+                    self.status_message = String::from(
+                        "Canal E2EE autenticado (XChaCha20-Poly1305) — listo para Fase 5.",
+                    );
+                }
+                SessionEvent::AuthFailed { message } => {
+                    let _ = self.pake_guard.record_failure();
+                    self.reset_pairing_state(false);
+                    self.session_state = SessionState::Closed;
+                    self.last_error = Some(message);
+                    if self.pake_guard.is_locked() {
+                        self.status_message =
+                            String::from("Sesión bloqueada tras agotar los intentos PAKE.");
+                    } else {
+                        self.status_message = format!(
+                            "Autenticación PAKE fallida. Intentos restantes: {}.",
+                            self.pake_guard.remaining_attempts()
+                        );
+                    }
+                }
+                SessionEvent::SessionClosed { reason } => {
+                    self.reset_pairing_state(false);
+                    self.session_state = SessionState::Closed;
+                    self.status_message = format!("Sesión cerrada ({reason}).");
+                }
+                SessionEvent::Error { message } => {
+                    self.reset_pairing_state(false);
+                    self.session_state = SessionState::Closed;
+                    self.last_error = Some(message);
+                    self.status_message = String::from("Error en la sesión E2EE.");
+                }
+            }
+        }
+    }
+
+    fn reset_pairing_state(&mut self, cancel_active: bool) {
+        if cancel_active && let Some(controller) = self.active_session.take() {
+            controller.cancel();
+        } else {
+            self.active_session = None;
+        }
+        if let Some(mut invite) = self.active_invite.take() {
+            invite.clear();
+        }
+        if let Some(mut qr) = self.qr_matrix.take() {
+            qr.clear();
+        }
+        self.active_sas = None;
+        self.show_invite_code = false;
+        self.show_qr = false;
+        self.local_sas_confirmed = false;
+        self.sas_verified = false;
+        self.session_ttl_secs = None;
     }
 
     fn allocate_entry_id(&mut self) -> u64 {

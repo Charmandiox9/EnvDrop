@@ -9,6 +9,7 @@ use envdrop_core::limits::{
 use envdrop_core::scanner::RiskLevel;
 
 use crate::file_dialog::{pick_destination_env_file, pick_source_env_file};
+use crate::qr;
 use crate::state::{AppMode, AppState};
 use crate::theme::{
     self, ACCENT, BADGE_FG, ERROR_FG, SUCCESS_FG, TEXT_MUTED, TEXT_PRIMARY, WARN_FG,
@@ -146,6 +147,9 @@ impl EnvDropApp {
 
         ui.add_space(14.0);
         self.render_prepared_package_card(ui);
+
+        ui.add_space(14.0);
+        self.render_send_pairing_card(ui);
 
         ui.add_space(14.0);
         render_protocol_limits_card(ui);
@@ -457,31 +461,259 @@ impl EnvDropApp {
         });
     }
 
+    fn render_send_pairing_card(&mut self, ui: &mut egui::Ui) {
+        let session_active = self.state.active_session.is_some();
+        let can_start = self.state.prepared_package.is_some() && !session_active;
+
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Emparejamiento E2EE (Fase 4)").strong());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Conecta mediante wss:// (o ws://localhost en desarrollo) y comparte la \
+                     invitación efímera fuera de banda.",
+                )
+                .small()
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("URL del relay:").color(TEXT_MUTED));
+                ui.add_enabled(
+                    !session_active,
+                    egui::TextEdit::singleline(&mut self.state.relay_url)
+                        .desired_width(320.0)
+                        .hint_text("wss://relay.ejemplo.com/ws"),
+                );
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(can_start, egui::Button::new("Iniciar sesión E2EE"))
+                    .clicked()
+                {
+                    self.state.start_sender_pairing(Some(ui.ctx().clone()));
+                }
+
+                if session_active && ui.button("Cancelar sesión").clicked() {
+                    self.state.cancel_pairing();
+                }
+            });
+
+            if self.state.active_invite.is_some() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                if let Some(ttl) = self.state.session_ttl_secs {
+                    ui.label(
+                        RichText::new(format!("Invitación de un solo uso (expira en ~{ttl} s)"))
+                            .small()
+                            .color(WARN_FG),
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Código:").color(TEXT_MUTED));
+                    if self.state.show_invite_code
+                        && let Some(invite) = &self.state.active_invite
+                    {
+                        let shareable = invite.to_shareable_string();
+                        ui.label(
+                            RichText::new(shareable.expose_secret())
+                                .monospace()
+                                .strong()
+                                .color(ACCENT),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("••••••••••••••••••••")
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let code_btn = if self.state.show_invite_code {
+                        "Ocultar código"
+                    } else {
+                        "Mostrar código"
+                    };
+                    if ui.button(code_btn).clicked() {
+                        self.state.show_invite_code = !self.state.show_invite_code;
+                    }
+
+                    let qr_btn = if self.state.show_qr {
+                        "Ocultar QR"
+                    } else {
+                        "Mostrar QR"
+                    };
+                    if ui.button(qr_btn).clicked() {
+                        self.state.show_qr = !self.state.show_qr;
+                    }
+                });
+
+                if self.state.show_qr
+                    && let Some(matrix) = &self.state.qr_matrix
+                {
+                    ui.add_space(10.0);
+                    qr::paint_qr(ui, matrix, 180.0);
+                }
+            }
+        });
+
+        self.render_sas_verification_card(ui);
+
+        if self.state.sas_verified {
+            ui.add_space(10.0);
+            render_e2ee_verified_badge(ui);
+        }
+    }
+
+    fn render_sas_verification_card(&mut self, ui: &mut egui::Ui) {
+        let Some(sas) = &self.state.active_sas else {
+            return;
+        };
+        let sas_display = sas.display_combined();
+
+        ui.add_space(14.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Verificación mutua de código SAS").strong());
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Confirma por voz, videollamada o en persona que ambos equipos muestran \
+                     exactamente el mismo código:",
+                )
+                .small()
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(10.0);
+
+            theme::badge_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(sas_display)
+                        .monospace()
+                        .strong()
+                        .size(18.0)
+                        .color(ACCENT),
+                );
+            });
+
+            if !self.state.sas_verified {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.state.local_sas_confirmed,
+                            egui::Button::new("Los códigos coinciden"),
+                        )
+                        .clicked()
+                    {
+                        self.state.confirm_sas();
+                    }
+
+                    if ui.button("No coinciden — Abortar").clicked() {
+                        self.state.reject_sas();
+                    }
+                });
+
+                if self.state.local_sas_confirmed {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Esperando confirmación del par...")
+                            .small()
+                            .color(WARN_FG),
+                    );
+                }
+            }
+        });
+    }
+
     fn render_receive_view(&mut self, ui: &mut egui::Ui) {
+        let session_active = self.state.active_session.is_some();
+        let locked = self.state.pake_guard.is_locked();
+
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading("Recibir variables en un archivo local");
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Ingresa el código de invitación de un solo uso y elige explícitamente la \
-                     ruta local donde se autorizará la escritura en fases posteriores.",
+                    "Ingresa la URL del relay, el código de invitación de un solo uso y elige \
+                     explícitamente la ruta local autorizada.",
                 )
                 .color(TEXT_MUTED),
             );
             ui.add_space(12.0);
 
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("URL del relay:").color(TEXT_MUTED));
+                ui.add_enabled(
+                    !session_active,
+                    egui::TextEdit::singleline(&mut self.state.relay_url)
+                        .desired_width(320.0)
+                        .hint_text("wss://relay.ejemplo.com/ws"),
+                );
+            });
+
+            ui.add_space(10.0);
             ui.label(RichText::new("Código de invitación").strong());
             ui.add_space(4.0);
-            ui.add(
+            ui.add_enabled(
+                !session_active && !locked,
                 egui::TextEdit::singleline(&mut self.state.invite_code_draft)
                     .password(true)
-                    .desired_width(360.0)
-                    .hint_text("Código enmascarado en memoria"),
+                    .desired_width(380.0)
+                    .hint_text("<session_id>.<código> o envdrop://v1?..."),
             );
 
+            if self.state.pake_guard.failed_attempts() > 0 {
+                ui.add_space(8.0);
+                if locked {
+                    ui.label(
+                        RichText::new(
+                            "Bloqueado: se alcanzó el límite máximo de intentos PAKE fallidos.",
+                        )
+                        .small()
+                        .strong()
+                        .color(ERROR_FG),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Intentos PAKE fallidos: {} / {} (restantes: {})",
+                            self.state.pake_guard.failed_attempts(),
+                            MAX_PAKE_ATTEMPTS,
+                            self.state.pake_guard.remaining_attempts()
+                        ))
+                        .small()
+                        .color(WARN_FG),
+                    );
+                }
+            }
+
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                let can_connect = !locked && !session_active;
+                if ui
+                    .add_enabled(can_connect, egui::Button::new("Conectar y emparejar"))
+                    .clicked()
+                {
+                    self.state.start_receiver_pairing(Some(ui.ctx().clone()));
+                }
+
+                if session_active && ui.button("Cancelar sesión").clicked() {
+                    self.state.cancel_pairing();
+                }
+
                 if ui.button("Elegir destino local...").clicked()
                     && let Some(selection) = pick_destination_env_file()
                 {
@@ -489,7 +721,9 @@ impl EnvDropApp {
                 }
 
                 let has_data = self.state.selected_destination.is_some()
-                    || !self.state.invite_code_draft.is_empty();
+                    || !self.state.invite_code_draft.is_empty()
+                    || self.state.active_session.is_some()
+                    || self.state.active_sas.is_some();
                 if ui
                     .add_enabled(has_data, egui::Button::new("Limpiar"))
                     .clicked()
@@ -513,11 +747,19 @@ impl EnvDropApp {
                 }
             });
         });
+
+        self.render_sas_verification_card(ui);
+
+        if self.state.sas_verified {
+            ui.add_space(10.0);
+            render_e2ee_verified_badge(ui);
+        }
     }
 }
 
 impl eframe::App for EnvDropApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.state.poll_session_events();
         self.render_top_bar(ui);
         self.render_status_bar(ui);
         self.render_central_panel(ui);
@@ -556,6 +798,17 @@ fn format_revealed_preview(raw: &str) -> String {
         (false, true) => format!("{bounded} (+multilínea)"),
         (false, false) => bounded,
     }
+}
+
+fn render_e2ee_verified_badge(ui: &mut egui::Ui) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new("Canal E2EE autenticado (XChaCha20-Poly1305) — listo para Fase 5")
+                .strong()
+                .color(SUCCESS_FG),
+        );
+    });
 }
 
 fn render_protocol_limits_card(ui: &mut egui::Ui) {
@@ -604,8 +857,14 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use envdrop_core::crypto::PakeHandshake;
+    use envdrop_core::error::CoreError;
+    use envdrop_core::invite::InviteCode;
     use envdrop_core::policy::AuthorizedPath;
-    use envdrop_core::protocol::SessionState;
+    use envdrop_core::protocol::{SessionRole, SessionState};
+
+    use crate::qr::QrMatrix;
+    use crate::session_worker::validate_relay_url;
 
     use super::*;
 
@@ -810,5 +1069,148 @@ mod tests {
         assert!(state.manual_key_draft.is_empty());
         assert!(state.manual_value_draft.is_empty());
         assert!(state.selected_source.is_none());
+    }
+
+    #[test]
+    fn validate_relay_url_allows_wss_and_localhost_rejects_remote_ws() {
+        assert_eq!(
+            validate_relay_url("  wss://relay.example.com/ws  "),
+            Ok(String::from("wss://relay.example.com/ws"))
+        );
+        assert_eq!(
+            validate_relay_url("WSS://relay.example.com:8443/ws"),
+            Ok(String::from("wss://relay.example.com:8443/ws"))
+        );
+        assert_eq!(
+            validate_relay_url("ws://127.0.0.1:8080/ws"),
+            Ok(String::from("ws://127.0.0.1:8080/ws"))
+        );
+        assert_eq!(
+            validate_relay_url("ws://localhost:8080/ws"),
+            Ok(String::from("ws://localhost:8080/ws"))
+        );
+        assert_eq!(
+            validate_relay_url("ws://[::1]:8080/ws"),
+            Ok(String::from("ws://[::1]:8080/ws"))
+        );
+
+        assert_eq!(
+            validate_relay_url("ws://example.com/ws"),
+            Err("Usa wss:// para servidores remotos (ws:// solo permitido en localhost)")
+        );
+        assert_eq!(
+            validate_relay_url("ws://user@localhost/ws"),
+            Err("Usa wss:// para servidores remotos (ws:// solo permitido en localhost)")
+        );
+        assert_eq!(
+            validate_relay_url("https://relay.example.com/ws"),
+            Err("La URL del relay debe iniciar con wss:// o ws://localhost")
+        );
+        assert!(validate_relay_url("   ").is_err());
+    }
+
+    #[test]
+    fn qr_matrix_encodes_invite_uri_and_redacts_debug() {
+        let sid = String::from("0123456789abcdef0123456789abcdef");
+        let invite = InviteCode::generate(sid).expect("should generate invite");
+        let qr_uri = invite.to_qr_uri();
+        let mut matrix = QrMatrix::encode(qr_uri.expose_secret()).expect("should encode QR");
+
+        assert!(matrix.width() >= 21);
+        let debug_output = format!("{matrix:?}");
+        assert!(debug_output.contains("width"));
+        assert!(!debug_output.contains("envdrop://"));
+        assert!(!debug_output.contains(invite.expose_passphrase()));
+
+        matrix.clear();
+        assert_eq!(matrix.width(), 0);
+        assert!(!matrix.is_dark(0, 0));
+    }
+
+    #[test]
+    fn pake_guard_tracks_and_locks_after_max_attempts_in_app_state() {
+        let mut state = AppState::default();
+        assert!(!state.pake_guard.is_locked());
+        assert_eq!(state.pake_guard.remaining_attempts(), MAX_PAKE_ATTEMPTS);
+
+        for _ in 0..MAX_PAKE_ATTEMPTS {
+            let _ = state.pake_guard.record_failure();
+        }
+
+        assert_eq!(state.pake_guard.failed_attempts(), MAX_PAKE_ATTEMPTS);
+        assert_eq!(state.pake_guard.remaining_attempts(), 0);
+        assert!(state.pake_guard.is_locked());
+        assert!(matches!(
+            state.pake_guard.record_failure(),
+            Err(CoreError::PakeAttemptsExceeded { .. })
+        ));
+
+        state.set_mode(AppMode::Receive);
+        state.clear_sensitive_state();
+        assert!(state.pake_guard.is_locked());
+
+        state.invite_code_draft =
+            String::from("0123456789abcdef0123456789abcdef.test-passphrase-1234");
+        state.start_receiver_pairing(None);
+        assert!(state.active_session.is_none());
+        assert!(state.invite_code_draft.is_empty());
+        assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn clear_sensitive_state_wipes_active_invite_qr_and_sas() {
+        let sid = String::from("0123456789abcdef0123456789abcdef");
+        let invite =
+            InviteCode::from_parts(sid.clone(), "dummy-passphrase-5678").expect("valid invite");
+        let qr_uri = invite.to_qr_uri();
+        let qr = QrMatrix::encode(qr_uri.expose_secret()).expect("encode QR");
+
+        let (sender_hs, sender_msg) =
+            PakeHandshake::start(SessionRole::Sender, sid.clone(), "dummy-passphrase-5678")
+                .expect("sender PAKE start");
+        let (receiver_hs, receiver_msg) =
+            PakeHandshake::start(SessionRole::Receiver, sid, "dummy-passphrase-5678")
+                .expect("receiver PAKE start");
+        let sender_ch = sender_hs.finish(&receiver_msg).expect("sender finish");
+        let _receiver_ch = receiver_hs.finish(&sender_msg).expect("receiver finish");
+        let sas = sender_ch.sas().clone();
+
+        let mut state = AppState::default();
+        state.active_invite = Some(invite);
+        state.qr_matrix = Some(qr);
+        state.active_sas = Some(sas);
+        state.show_invite_code = true;
+        state.show_qr = true;
+        state.local_sas_confirmed = true;
+        state.sas_verified = true;
+        state.session_ttl_secs = Some(SESSION_TTL_SECS);
+        state.session_state = SessionState::ManifestReview;
+
+        state.clear_sensitive_state();
+
+        assert!(state.active_invite.is_none());
+        assert!(state.qr_matrix.is_none());
+        assert!(state.active_sas.is_none());
+        assert!(!state.show_invite_code);
+        assert!(!state.show_qr);
+        assert!(!state.local_sas_confirmed);
+        assert!(!state.sas_verified);
+        assert!(state.session_ttl_secs.is_none());
+        assert_eq!(state.session_state, SessionState::Idle);
+    }
+
+    #[test]
+    fn app_state_debug_redacts_active_invite_passphrase() {
+        let mut state = AppState::default();
+        let invite = InviteCode::from_parts(
+            String::from("0123456789abcdef0123456789abcdef"),
+            "SECRET-PASSPHRASE-9999",
+        )
+        .expect("valid invite");
+        state.active_invite = Some(invite);
+
+        let debug_output = format!("{state:?}");
+        assert!(!debug_output.contains("SECRET-PASSPHRASE-9999"));
+        assert!(debug_output.contains("has_active_invite: true"));
     }
 }

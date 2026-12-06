@@ -2,6 +2,8 @@
 
 mod app;
 mod file_dialog;
+mod qr;
+mod session_worker;
 mod state;
 mod theme;
 
