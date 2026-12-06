@@ -19,9 +19,13 @@ El repositorio está organizado como un workspace Cargo 100% Rust:
 ├── fixtures/                   # Archivos .env ficticios para pruebas (Fase 2/5/6)
 │   ├── sample.env
 │   └── sample-conflict.env
-├── scripts/                    # Scripts locales de empaquetado release (Windows / macOS / Linux)
+├── scripts/                    # Scripts locales de empaquetado release (Windows / macOS / Linux / .deb)
+│   ├── package-deb.sh
 │   ├── package-release.ps1
 │   └── package-release.sh
+├── packaging/                  # Integración de escritorio y paquetes nativos Linux (Ubuntu / Arch)
+│   ├── arch/PKGBUILD
+│   └── linux/                  # envdrop.desktop, install.sh, uninstall.sh
 └── crates/
     ├── envdrop-core/           # Límites, protocolo, invite, crypto (SPAKE2/HKDF/SAS/XChaCha20-Poly1305), transfer, policy, logging, env_parser, scanner, package, git_protect, merge y safe_write
     ├── envdrop-app/            # GUI nativa (egui / eframe 0.38.0 + glow + rfd), QR offline (qr.rs), session_worker, verificación SAS y flujo receptor (Git Protection, Smart ENV Merge y doble autorización)
@@ -81,8 +85,26 @@ El perfil `[profile.release]` en [`Cargo.toml`](Cargo.toml) aplica `lto = "thin"
 ```
 
 ```bash
-# macOS / Linux (genera dist/envdrop-<version>-<os>-<arch>.tar.gz y SHA256SUMS.txt)
+# macOS / Linux (genera .tar.gz, en Ubuntu/Debian también .deb, y SHA256SUMS.txt)
 ./scripts/package-release.sh
 ```
 
-Para publicar *prereleases* multiplataforma (`linux-x86_64`, `macos-aarch64`, `windows-x86_64` + `SHA256SUMS.txt` combinado) mediante GitHub Actions, revisa [`.github/workflows/release.yml`](.github/workflows/release.yml) (activado por etiquetas `v*` o ejecución manual `workflow_dispatch`).
+### Instalación en Linux (Ubuntu / Arch / genérico)
+
+- **Ubuntu / Debian (`.deb`):**
+  ```bash
+  sudo apt install ./dist/envdrop_0.1.0_amd64.deb
+  ```
+- **Arch Linux (`PKGBUILD`):**
+  ```bash
+  cd packaging/arch
+  makepkg -si
+  ```
+- **Cualquier distro Linux (`.tar.gz`):**
+  ```bash
+  tar -xzf envdrop-0.1.0-linux-x86_64.tar.gz
+  cd envdrop-0.1.0-linux-x86_64
+  ./install.sh   # o ./uninstall.sh para desinstalar
+  ```
+
+Para publicar *prereleases* multiplataforma (`envdrop_*_amd64.deb`, `linux-x86_64.tar.gz`, `macos-aarch64.tar.gz`, `windows-x86_64.zip` + `SHA256SUMS.txt` combinado) mediante GitHub Actions, revisa [`.github/workflows/release.yml`](.github/workflows/release.yml) (activado por etiquetas `v*` o ejecución manual `workflow_dispatch`).

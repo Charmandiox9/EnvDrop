@@ -114,20 +114,19 @@ EOF
     cp "${REPO_ROOT}/target/release/envdrop-relay" "${STAGE_DIR}/envdrop-relay"
     chmod +x "${STAGE_DIR}/envdrop-app" "${STAGE_DIR}/envdrop-relay"
 
-    cat > "${STAGE_DIR}/envdrop.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=EnvDrop
-Comment=Zero-trust P2P E2EE .env secret sharing
-Exec=envdrop-app
-Terminal=false
-Categories=Utility;Security;
-EOF
+    cp "${REPO_ROOT}/packaging/linux/envdrop.desktop" "${STAGE_DIR}/envdrop.desktop"
+    cp "${REPO_ROOT}/packaging/linux/install.sh" "${STAGE_DIR}/install.sh"
+    cp "${REPO_ROOT}/packaging/linux/uninstall.sh" "${STAGE_DIR}/uninstall.sh"
+    chmod +x "${STAGE_DIR}/install.sh" "${STAGE_DIR}/uninstall.sh"
 
     copy_docs_and_relay "${STAGE_DIR}"
 
     tar -C "${DIST_DIR}" -czf "${ARCHIVE_PATH}" "${PKG_NAME}"
     rm -rf "${STAGE_DIR}"
+
+    if command -v dpkg-deb >/dev/null 2>&1; then
+      bash "${REPO_ROOT}/scripts/package-deb.sh" --skip-build "${VERSION}"
+    fi
     ;;
   *)
     echo "Unsupported OS: ${OS_NAME}" >&2
@@ -135,11 +134,17 @@ EOF
     ;;
 esac
 
-ARCHIVE_FILE="$(basename "${ARCHIVE_PATH}")"
+SUM_FILES=("$(basename "${ARCHIVE_PATH}")")
+for deb_file in "${DIST_DIR}"/envdrop_"${VERSION}"_*.deb; do
+  if [ -f "${deb_file}" ]; then
+    SUM_FILES+=("$(basename "${deb_file}")")
+  fi
+done
+
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "${DIST_DIR}" && sha256sum "${ARCHIVE_FILE}" > SHA256SUMS.txt)
+  (cd "${DIST_DIR}" && sha256sum "${SUM_FILES[@]}" > SHA256SUMS.txt)
 elif command -v shasum >/dev/null 2>&1; then
-  (cd "${DIST_DIR}" && shasum -a 256 "${ARCHIVE_FILE}" > SHA256SUMS.txt)
+  (cd "${DIST_DIR}" && shasum -a 256 "${SUM_FILES[@]}" > SHA256SUMS.txt)
 else
   echo "Neither sha256sum nor shasum is available." >&2
   exit 1

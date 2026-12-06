@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=EnvDrop
+Comment=Zero-trust P2P E2EE .env secret sharing
+Exec=envdrop-app
+Terminal=false
+Categories=Utility;Security;
+StartupWMClass=envdrop-app

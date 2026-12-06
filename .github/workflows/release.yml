@@ -92,9 +92,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-publish
-          find release-download -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release-publish/ \;
+          find release-download -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.deb' \) -exec cp {} release-publish/ \;
           cd release-publish
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip *.deb > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Publish GitHub prerelease
         uses: softprops/action-gh-release@v2
@@ -108,11 +108,15 @@ jobs:
             Validate workflows first using dummy fixtures (`fixtures/sample.env`) before sharing real secrets.
 
             ## Included Artifacts
-            - `envdrop-*-linux-x86_64.tar.gz` — `envdrop-app`, `envdrop-relay`, `.desktop` launcher, docs, and relay deployment manifests.
+            - `envdrop_*_amd64.deb` — Ubuntu / Debian native package (`sudo apt install ./envdrop_*_amd64.deb`).
+            - `envdrop-*-linux-x86_64.tar.gz` — `envdrop-app`, `envdrop-relay`, `envdrop.desktop`, `install.sh` / `uninstall.sh`, docs, and relay manifests.
             - `envdrop-*-macos-aarch64.tar.gz` — `EnvDrop.app` bundle, `envdrop-relay`, docs, and relay deployment manifests.
             - `envdrop-*-windows-x86_64.zip` — `envdrop-app.exe`, `envdrop-relay.exe`, docs, and relay deployment manifests.
-            - `SHA256SUMS.txt` — Combined SHA-256 checksums for all release archives.
+            - `SHA256SUMS.txt` — Combined SHA-256 checksums for all release artifacts.
+
+            For Arch Linux, build natively with [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`makepkg -si`).
           files: |
             release-publish/*.tar.gz
             release-publish/*.zip
+            release-publish/*.deb
             release-publish/SHA256SUMS.txt
