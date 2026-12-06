@@ -10,8 +10,14 @@ use envdrop_core::crypto::{PakeHandshake, SasCode, SecureChannel};
 use envdrop_core::error::CoreError;
 use envdrop_core::invite::InviteCode;
 use envdrop_core::limits::{MAX_PAYLOAD_BYTES, PROTOCOL_VERSION};
+use envdrop_core::package::TransferPackage;
 use envdrop_core::protocol::{
     SessionRole, SessionState, WireEnvelope, WirePayload, validate_envelope,
+};
+use envdrop_core::secret::SecretEntry;
+use envdrop_core::transfer::{
+    InnerTransferMessage, TransferItem, bundle_from_package, decode_transfer_message,
+    encode_transfer_message, manifest_from_package, validate_bundle_matches_manifest,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -116,6 +122,14 @@ pub enum SessionCommand {
     ConfirmSas,
     /// Rechaza el código SAS y aborta la sesión.
     RejectSas,
+    /// Autoriza en el receptor el envío de `ReceiverApproved` tras revisar manifiesto y destino.
+    ApproveReceiverTransfer,
+    /// Autoriza en el emisor el cifrado y envío de los valores secretos (`TransferBundle`).
+    ApproveSenderTransfer,
+    /// Notifica al trabajador que la escritura atómica en el receptor concluyó con éxito.
+    CompleteReceiverWrite { applied_count: usize },
+    /// Notifica al trabajador que falló la escritura segura en el receptor.
+    FailReceiverWrite,
     /// Cancela la sesión activa por decisión del usuario o cierre de la ventana.
     Cancel,
 }
@@ -130,11 +144,19 @@ pub enum SessionEvent {
     SasReady { sas: SasCode },
     /// Ambos pares confirmaron el SAS y el canal autenticado quedó verificado.
     ChannelVerified,
+    /// El receptor recibió el manifiesto de nombres de variables (sin valores).
+    ManifestReceived { keys: Vec<String> },
+    /// El receptor aprobó el destino y el merge; el emisor puede solicitar doble autorización.
+    ReceiverReadyForTransfer,
+    /// El receptor descifró y validó el paquete de variables recibido.
+    BundleReceived { entries: Vec<SecretEntry> },
+    /// La transferencia cifrada y escritura local finalizaron correctamente.
+    TransferCompleted { applied_count: usize },
     /// Falló la verificación criptográfica (código incorrecto o manipulación).
     AuthFailed { message: String },
     /// La sesión fue cerrada por el par, el relay o el usuario.
     SessionClosed { reason: String },
-    /// Error de red o protocolo durante el emparejamiento.
+    /// Error de red o protocolo durante el emparejamiento o la transferencia.
     Error { message: String },
 }
 
@@ -150,6 +172,19 @@ impl fmt::Debug for SessionEvent {
                 .finish(),
             Self::SasReady { sas } => f.debug_struct("SasReady").field("sas", sas).finish(),
             Self::ChannelVerified => f.write_str("ChannelVerified"),
+            Self::ManifestReceived { keys } => f
+                .debug_struct("ManifestReceived")
+                .field("keys", keys)
+                .finish(),
+            Self::ReceiverReadyForTransfer => f.write_str("ReceiverReadyForTransfer"),
+            Self::BundleReceived { entries } => f
+                .debug_struct("BundleReceived")
+                .field("entry_count", &entries.len())
+                .finish(),
+            Self::TransferCompleted { applied_count } => f
+                .debug_struct("TransferCompleted")
+                .field("applied_count", applied_count)
+                .finish(),
             Self::AuthFailed { message } => f
                 .debug_struct("AuthFailed")
                 .field("message", message)
@@ -182,14 +217,18 @@ impl Drop for SessionController {
 }
 
 enum WorkerRoleInit {
-    Sender,
+    Sender { package: TransferPackage },
     Receiver { invite: InviteCode },
 }
 
 impl SessionController {
-    /// Inicia un trabajador de sesión en rol de emisor.
-    pub fn start_sender(relay_url: String, repaint_ctx: Option<egui::Context>) -> Self {
-        Self::spawn(WorkerRoleInit::Sender, relay_url, repaint_ctx)
+    /// Inicia un trabajador de sesión en rol de emisor con el paquete validado en memoria.
+    pub fn start_sender(
+        relay_url: String,
+        package: TransferPackage,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Self {
+        Self::spawn(WorkerRoleInit::Sender { package }, relay_url, repaint_ctx)
     }
 
     /// Inicia un trabajador de sesión en rol de receptor con la invitación analizada.
@@ -274,10 +313,11 @@ async fn run_worker(
     event_tx: std::sync::mpsc::Sender<SessionEvent>,
     repaint_ctx: Option<egui::Context>,
 ) {
-    let mut initial_invite = match role_init {
-        WorkerRoleInit::Sender => None,
-        WorkerRoleInit::Receiver { invite } => Some(invite),
+    let (mut initial_invite, sender_package) = match role_init {
+        WorkerRoleInit::Sender { package } => (None, Some(package)),
+        WorkerRoleInit::Receiver { invite } => (Some(invite), None),
     };
+    let mut sender_package_guard = PackageClearGuard(sender_package);
 
     let connect_fut = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&relay_url));
     let ws_stream = tokio::select! {
@@ -286,6 +326,7 @@ async fn run_worker(
                 Ok(Ok((stream, _response))) => stream,
                 Ok(Err(err)) => {
                     clear_invite(&mut initial_invite);
+                    sender_package_guard.clear();
                     emit_event(
                         &event_tx,
                         repaint_ctx.as_ref(),
@@ -297,6 +338,7 @@ async fn run_worker(
                 }
                 Err(_) => {
                     clear_invite(&mut initial_invite);
+                    sender_package_guard.clear();
                     emit_event(
                         &event_tx,
                         repaint_ctx.as_ref(),
@@ -309,8 +351,9 @@ async fn run_worker(
             }
         }
         cmd = cmd_rx.recv() => {
+            clear_invite(&mut initial_invite);
+            sender_package_guard.clear();
             if matches!(cmd, None | Some(SessionCommand::Cancel | SessionCommand::RejectSas)) {
-                clear_invite(&mut initial_invite);
                 emit_event(
                     &event_tx,
                     repaint_ctx.as_ref(),
@@ -318,9 +361,7 @@ async fn run_worker(
                         reason: String::from("user_cancelled"),
                     },
                 );
-                return;
             }
-            clear_invite(&mut initial_invite);
             return;
         }
     };
@@ -354,6 +395,7 @@ async fn run_worker(
     let mut channel = match channel_result {
         Some(channel) => channel,
         None => {
+            sender_package_guard.clear();
             let _ = ws_sink.close().await;
             return;
         }
@@ -370,6 +412,7 @@ async fn run_worker(
     .await;
 
     if !verified {
+        sender_package_guard.clear();
         channel.close();
         let _ = ws_sink.close().await;
         return;
@@ -386,15 +429,31 @@ async fn run_worker(
         SessionEvent::StateChanged(SessionState::ManifestReview),
     );
 
-    wait_after_verification(
-        &mut channel,
-        &mut ws_sink,
-        &mut ws_read,
-        &mut cmd_rx,
-        &event_tx,
-        repaint_ctx.as_ref(),
-    )
-    .await;
+    match sender_package_guard.take() {
+        Some(package) => {
+            run_sender_transfer(
+                package,
+                &mut channel,
+                &mut ws_sink,
+                &mut ws_read,
+                &mut cmd_rx,
+                &event_tx,
+                repaint_ctx.as_ref(),
+            )
+            .await;
+        }
+        None => {
+            run_receiver_transfer(
+                &mut channel,
+                &mut ws_sink,
+                &mut ws_read,
+                &mut cmd_rx,
+                &event_tx,
+                repaint_ctx.as_ref(),
+            )
+            .await;
+        }
+    }
 
     channel.close();
     let _ = ws_sink.close().await;
@@ -893,6 +952,12 @@ async fn run_sas_confirmation(
                         );
                         return false;
                     }
+                    Some(
+                        SessionCommand::ApproveReceiverTransfer
+                        | SessionCommand::ApproveSenderTransfer
+                        | SessionCommand::CompleteReceiverWrite { .. }
+                        | SessionCommand::FailReceiverWrite,
+                    ) => {}
                 }
             }
             ws_item = ws_read.next() => {
@@ -967,7 +1032,159 @@ async fn run_sas_confirmation(
     true
 }
 
-async fn wait_after_verification(
+async fn run_sender_transfer(
+    package: TransferPackage,
+    channel: &mut SecureChannel,
+    ws_sink: &mut WsSink,
+    ws_read: &mut WsRead,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    event_tx: &std::sync::mpsc::Sender<SessionEvent>,
+    repaint_ctx: Option<&egui::Context>,
+) {
+    let mut package_guard = PackageClearGuard(Some(package));
+    let session_id = channel.session_id().to_owned();
+
+    let manifest_msg = {
+        let Some(pkg) = package_guard.0.as_ref() else {
+            return;
+        };
+        match manifest_from_package(pkg) {
+            Ok(msg) => msg,
+            Err(err) => {
+                package_guard.clear();
+                let _ = send_close(ws_sink, Some(session_id), "internal_error").await;
+                emit_event(
+                    event_tx,
+                    repaint_ctx,
+                    SessionEvent::Error {
+                        message: err.to_string(),
+                    },
+                );
+                return;
+            }
+        }
+    };
+    if let Err(msg) = send_encrypted_transfer_message(channel, ws_sink, &manifest_msg).await {
+        package_guard.clear();
+        let _ = send_close(ws_sink, Some(session_id), "internal_error").await;
+        emit_event(event_tx, repaint_ctx, SessionEvent::Error { message: msg });
+        return;
+    }
+
+    match recv_encrypted_transfer_message(
+        channel,
+        ws_sink,
+        ws_read,
+        cmd_rx,
+        &session_id,
+        event_tx,
+        repaint_ctx,
+    )
+    .await
+    {
+        Some(InnerTransferMessage::ReceiverApproved) => {}
+        Some(_) => {
+            package_guard.clear();
+            emit_protocol_error(ws_sink, Some(session_id), event_tx, repaint_ctx).await;
+            return;
+        }
+        None => {
+            package_guard.clear();
+            return;
+        }
+    }
+
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::AwaitingTransferAuth),
+    );
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::ReceiverReadyForTransfer,
+    );
+
+    if !wait_for_sender_approval(ws_sink, ws_read, cmd_rx, &session_id, event_tx, repaint_ctx).await
+    {
+        package_guard.clear();
+        return;
+    }
+
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::Transferring),
+    );
+
+    let bundle_msg = {
+        let Some(pkg) = package_guard.0.as_ref() else {
+            return;
+        };
+        match bundle_from_package(pkg) {
+            Ok(msg) => msg,
+            Err(err) => {
+                package_guard.clear();
+                let _ = send_close(ws_sink, Some(session_id), "internal_error").await;
+                emit_event(
+                    event_tx,
+                    repaint_ctx,
+                    SessionEvent::Error {
+                        message: err.to_string(),
+                    },
+                );
+                return;
+            }
+        }
+    };
+    let send_res = send_encrypted_transfer_message(channel, ws_sink, &bundle_msg).await;
+    package_guard.clear();
+    drop(bundle_msg);
+
+    if let Err(msg) = send_res {
+        let _ = send_close(ws_sink, Some(session_id), "internal_error").await;
+        emit_event(event_tx, repaint_ctx, SessionEvent::Error { message: msg });
+        return;
+    }
+
+    let applied_count = match recv_encrypted_transfer_message(
+        channel,
+        ws_sink,
+        ws_read,
+        cmd_rx,
+        &session_id,
+        event_tx,
+        repaint_ctx,
+    )
+    .await
+    {
+        Some(InnerTransferMessage::TransferAck { applied_count }) => applied_count,
+        Some(_) => {
+            emit_protocol_error(ws_sink, Some(session_id), event_tx, repaint_ctx).await;
+            return;
+        }
+        None => return,
+    };
+
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::Completed),
+    );
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::TransferCompleted { applied_count },
+    );
+    let _ = send_close(ws_sink, Some(session_id), "transfer_complete").await;
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::Closed),
+    );
+}
+
+async fn run_receiver_transfer(
     channel: &mut SecureChannel,
     ws_sink: &mut WsSink,
     ws_read: &mut WsRead,
@@ -976,12 +1193,145 @@ async fn wait_after_verification(
     repaint_ctx: Option<&egui::Context>,
 ) {
     let session_id = channel.session_id().to_owned();
+
+    let expected_keys = match recv_encrypted_transfer_message(
+        channel,
+        ws_sink,
+        ws_read,
+        cmd_rx,
+        &session_id,
+        event_tx,
+        repaint_ctx,
+    )
+    .await
+    {
+        Some(InnerTransferMessage::Manifest { keys }) if !keys.is_empty() => {
+            let expected = keys.clone();
+            emit_event(
+                event_tx,
+                repaint_ctx,
+                SessionEvent::ManifestReceived { keys },
+            );
+            expected
+        }
+        Some(_) => {
+            emit_protocol_error(ws_sink, Some(session_id), event_tx, repaint_ctx).await;
+            return;
+        }
+        None => return,
+    };
+
+    if !wait_for_receiver_approval(ws_sink, ws_read, cmd_rx, &session_id, event_tx, repaint_ctx)
+        .await
+    {
+        return;
+    }
+
+    if let Err(msg) =
+        send_encrypted_transfer_message(channel, ws_sink, &InnerTransferMessage::ReceiverApproved)
+            .await
+    {
+        let _ = send_close(ws_sink, Some(session_id), "internal_error").await;
+        emit_event(event_tx, repaint_ctx, SessionEvent::Error { message: msg });
+        return;
+    }
+
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::AwaitingTransferAuth),
+    );
+
+    let entries = match recv_encrypted_transfer_message(
+        channel,
+        ws_sink,
+        ws_read,
+        cmd_rx,
+        &session_id,
+        event_tx,
+        repaint_ctx,
+    )
+    .await
+    {
+        Some(InnerTransferMessage::TransferBundle { entries }) => {
+            if validate_bundle_matches_manifest(&expected_keys, &entries).is_err() {
+                emit_protocol_error(ws_sink, Some(session_id), event_tx, repaint_ctx).await;
+                return;
+            }
+            entries
+                .into_iter()
+                .map(TransferItem::into_secret_entry)
+                .collect::<Vec<SecretEntry>>()
+        }
+        Some(_) => {
+            emit_protocol_error(ws_sink, Some(session_id), event_tx, repaint_ctx).await;
+            return;
+        }
+        None => return,
+    };
+
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::Transferring),
+    );
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::BundleReceived { entries },
+    );
+
+    let Some(applied_count) =
+        wait_for_receiver_write(ws_sink, ws_read, cmd_rx, &session_id, event_tx, repaint_ctx).await
+    else {
+        return;
+    };
+
+    if let Err(msg) = send_encrypted_transfer_message(
+        channel,
+        ws_sink,
+        &InnerTransferMessage::TransferAck { applied_count },
+    )
+    .await
+    {
+        let _ = send_close(ws_sink, Some(session_id), "internal_error").await;
+        emit_event(event_tx, repaint_ctx, SessionEvent::Error { message: msg });
+        return;
+    }
+
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::Completed),
+    );
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::TransferCompleted { applied_count },
+    );
+    let _ = send_close(ws_sink, Some(session_id), "transfer_complete").await;
+    emit_event(
+        event_tx,
+        repaint_ctx,
+        SessionEvent::StateChanged(SessionState::Closed),
+    );
+}
+
+async fn wait_for_sender_approval(
+    ws_sink: &mut WsSink,
+    ws_read: &mut WsRead,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    session_id: &str,
+    event_tx: &std::sync::mpsc::Sender<SessionEvent>,
+    repaint_ctx: Option<&egui::Context>,
+) -> bool {
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
+                    Some(SessionCommand::ApproveSenderTransfer) => return true,
                     Some(SessionCommand::Cancel) | None => {
-                        let _ = send_close(ws_sink, Some(session_id), "user_cancelled").await;
+                        let _ = send_close(ws_sink, Some(session_id.to_owned()), "user_cancelled").await;
                         emit_event(
                             event_tx,
                             repaint_ctx,
@@ -989,10 +1339,10 @@ async fn wait_after_verification(
                                 reason: String::from("user_cancelled"),
                             },
                         );
-                        break;
+                        return false;
                     }
                     Some(SessionCommand::RejectSas) => {
-                        let _ = send_close(ws_sink, Some(session_id), "sas_mismatch").await;
+                        let _ = send_close(ws_sink, Some(session_id.to_owned()), "sas_mismatch").await;
                         emit_event(
                             event_tx,
                             repaint_ctx,
@@ -1000,53 +1350,298 @@ async fn wait_after_verification(
                                 reason: String::from("sas_mismatch"),
                             },
                         );
-                        break;
+                        return false;
                     }
-                    Some(SessionCommand::ConfirmSas) => {}
+                    Some(
+                        SessionCommand::ConfirmSas
+                        | SessionCommand::ApproveReceiverTransfer
+                        | SessionCommand::CompleteReceiverWrite { .. }
+                        | SessionCommand::FailReceiverWrite,
+                    ) => {}
                 }
             }
             ws_item = ws_read.next() => {
-                match parse_ws_item(ws_item) {
-                    WsReadStep::Continue => continue,
-                    WsReadStep::Closed => {
-                        emit_event(
-                            event_tx,
-                            repaint_ctx,
-                            SessionEvent::SessionClosed {
-                                reason: String::from("connection_closed"),
-                            },
-                        );
-                        break;
-                    }
-                    WsReadStep::Error(msg) => {
-                        emit_event(event_tx, repaint_ctx, SessionEvent::Error { message: msg });
-                        break;
-                    }
-                    WsReadStep::Envelope(env) => match env.payload {
-                        WirePayload::SessionClosed { reason } => {
-                            emit_event(
-                                event_tx,
-                                repaint_ctx,
-                                SessionEvent::SessionClosed { reason },
-                            );
-                            break;
-                        }
-                        WirePayload::Error { code } => {
-                            emit_event(
-                                event_tx,
-                                repaint_ctx,
-                                SessionEvent::Error {
-                                    message: format_relay_error(&code),
-                                },
-                            );
-                            break;
-                        }
-                        _ => {}
-                    },
+                if !handle_idle_ws_item(ws_item, ws_sink, session_id, event_tx, repaint_ctx).await {
+                    return false;
                 }
             }
         }
     }
+}
+
+async fn wait_for_receiver_approval(
+    ws_sink: &mut WsSink,
+    ws_read: &mut WsRead,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    session_id: &str,
+    event_tx: &std::sync::mpsc::Sender<SessionEvent>,
+    repaint_ctx: Option<&egui::Context>,
+) -> bool {
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCommand::ApproveReceiverTransfer) => return true,
+                    Some(SessionCommand::Cancel) | None => {
+                        let _ = send_close(ws_sink, Some(session_id.to_owned()), "user_cancelled").await;
+                        emit_event(
+                            event_tx,
+                            repaint_ctx,
+                            SessionEvent::SessionClosed {
+                                reason: String::from("user_cancelled"),
+                            },
+                        );
+                        return false;
+                    }
+                    Some(SessionCommand::RejectSas) => {
+                        let _ = send_close(ws_sink, Some(session_id.to_owned()), "sas_mismatch").await;
+                        emit_event(
+                            event_tx,
+                            repaint_ctx,
+                            SessionEvent::SessionClosed {
+                                reason: String::from("sas_mismatch"),
+                            },
+                        );
+                        return false;
+                    }
+                    Some(
+                        SessionCommand::ConfirmSas
+                        | SessionCommand::ApproveSenderTransfer
+                        | SessionCommand::CompleteReceiverWrite { .. }
+                        | SessionCommand::FailReceiverWrite,
+                    ) => {}
+                }
+            }
+            ws_item = ws_read.next() => {
+                if !handle_idle_ws_item(ws_item, ws_sink, session_id, event_tx, repaint_ctx).await {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_receiver_write(
+    ws_sink: &mut WsSink,
+    ws_read: &mut WsRead,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    session_id: &str,
+    event_tx: &std::sync::mpsc::Sender<SessionEvent>,
+    repaint_ctx: Option<&egui::Context>,
+) -> Option<usize> {
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCommand::CompleteReceiverWrite { applied_count }) => {
+                        return Some(applied_count);
+                    }
+                    Some(SessionCommand::FailReceiverWrite) => {
+                        let _ = send_close(ws_sink, Some(session_id.to_owned()), "write_failed").await;
+                        emit_event(
+                            event_tx,
+                            repaint_ctx,
+                            SessionEvent::SessionClosed {
+                                reason: String::from("write_failed"),
+                            },
+                        );
+                        return None;
+                    }
+                    Some(SessionCommand::Cancel) | None => {
+                        let _ = send_close(ws_sink, Some(session_id.to_owned()), "user_cancelled").await;
+                        emit_event(
+                            event_tx,
+                            repaint_ctx,
+                            SessionEvent::SessionClosed {
+                                reason: String::from("user_cancelled"),
+                            },
+                        );
+                        return None;
+                    }
+                    Some(SessionCommand::RejectSas) => {
+                        let _ = send_close(ws_sink, Some(session_id.to_owned()), "sas_mismatch").await;
+                        emit_event(
+                            event_tx,
+                            repaint_ctx,
+                            SessionEvent::SessionClosed {
+                                reason: String::from("sas_mismatch"),
+                            },
+                        );
+                        return None;
+                    }
+                    Some(
+                        SessionCommand::ConfirmSas
+                        | SessionCommand::ApproveReceiverTransfer
+                        | SessionCommand::ApproveSenderTransfer,
+                    ) => {}
+                }
+            }
+            ws_item = ws_read.next() => {
+                if !handle_idle_ws_item(ws_item, ws_sink, session_id, event_tx, repaint_ctx).await {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_idle_ws_item(
+    ws_item: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    ws_sink: &mut WsSink,
+    session_id: &str,
+    event_tx: &std::sync::mpsc::Sender<SessionEvent>,
+    repaint_ctx: Option<&egui::Context>,
+) -> bool {
+    match parse_ws_item(ws_item) {
+        WsReadStep::Continue => true,
+        WsReadStep::Closed => {
+            emit_event(
+                event_tx,
+                repaint_ctx,
+                SessionEvent::SessionClosed {
+                    reason: String::from("connection_closed"),
+                },
+            );
+            false
+        }
+        WsReadStep::Error(msg) => {
+            emit_event(event_tx, repaint_ctx, SessionEvent::Error { message: msg });
+            false
+        }
+        WsReadStep::Envelope(env) => match env.payload {
+            WirePayload::SessionClosed { reason } => {
+                emit_event(
+                    event_tx,
+                    repaint_ctx,
+                    SessionEvent::SessionClosed { reason },
+                );
+                false
+            }
+            WirePayload::Error { code } => {
+                emit_event(
+                    event_tx,
+                    repaint_ctx,
+                    SessionEvent::Error {
+                        message: format_relay_error(&code),
+                    },
+                );
+                false
+            }
+            _ => {
+                emit_protocol_error(ws_sink, Some(session_id.to_owned()), event_tx, repaint_ctx)
+                    .await;
+                false
+            }
+        },
+    }
+}
+
+async fn send_encrypted_transfer_message(
+    channel: &mut SecureChannel,
+    ws_sink: &mut WsSink,
+    msg: &InnerTransferMessage,
+) -> Result<(), String> {
+    let mut plaintext = encode_transfer_message(msg).map_err(|err| err.to_string())?;
+    let encrypted = channel.encrypt_frame(&plaintext);
+    wipe_bytes(&mut plaintext);
+    let envelope = encrypted.map_err(|err| err.to_string())?;
+    send_envelope(ws_sink, &envelope).await
+}
+
+async fn recv_encrypted_transfer_message(
+    channel: &mut SecureChannel,
+    ws_sink: &mut WsSink,
+    ws_read: &mut WsRead,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    session_id: &str,
+    event_tx: &std::sync::mpsc::Sender<SessionEvent>,
+    repaint_ctx: Option<&egui::Context>,
+) -> Option<InnerTransferMessage> {
+    let envelope = recv_envelope(
+        ws_read,
+        cmd_rx,
+        ws_sink,
+        Some(session_id),
+        event_tx,
+        repaint_ctx,
+    )
+    .await?;
+
+    match envelope.payload {
+        WirePayload::EncryptedFrame { .. } => match channel.decrypt_frame(&envelope) {
+            Ok(mut decrypted) => {
+                let decoded = decode_transfer_message(&mut decrypted);
+                wipe_bytes(&mut decrypted);
+                match decoded {
+                    Ok(msg) => Some(msg),
+                    Err(_) => {
+                        emit_protocol_error(
+                            ws_sink,
+                            Some(session_id.to_owned()),
+                            event_tx,
+                            repaint_ctx,
+                        )
+                        .await;
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = send_close(ws_sink, Some(session_id.to_owned()), "auth_failed").await;
+                emit_auth_or_core_error(&err, event_tx, repaint_ctx);
+                None
+            }
+        },
+        WirePayload::SessionClosed { reason } => {
+            emit_event(
+                event_tx,
+                repaint_ctx,
+                SessionEvent::SessionClosed { reason },
+            );
+            None
+        }
+        WirePayload::Error { code } => {
+            emit_event(
+                event_tx,
+                repaint_ctx,
+                SessionEvent::Error {
+                    message: format_relay_error(&code),
+                },
+            );
+            None
+        }
+        _ => {
+            emit_protocol_error(ws_sink, Some(session_id.to_owned()), event_tx, repaint_ctx).await;
+            None
+        }
+    }
+}
+
+struct PackageClearGuard(Option<TransferPackage>);
+
+impl PackageClearGuard {
+    fn clear(&mut self) {
+        if let Some(pkg) = self.0.as_mut() {
+            pkg.clear();
+        }
+        self.0 = None;
+    }
+
+    fn take(&mut self) -> Option<TransferPackage> {
+        self.0.take()
+    }
+}
+
+impl Drop for PackageClearGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn wipe_bytes(buf: &mut Vec<u8>) {
+    buf.fill(0);
+    std::hint::black_box(buf.as_slice());
+    buf.clear();
 }
 
 enum WsReadStep {
@@ -1144,7 +1739,13 @@ async fn recv_envelope(
                         );
                         return None;
                     }
-                    Some(SessionCommand::ConfirmSas) => {}
+                    Some(
+                        SessionCommand::ConfirmSas
+                        | SessionCommand::ApproveReceiverTransfer
+                        | SessionCommand::ApproveSenderTransfer
+                        | SessionCommand::CompleteReceiverWrite { .. }
+                        | SessionCommand::FailReceiverWrite,
+                    ) => {}
                 }
             }
             ws_item = ws_read.next() => {

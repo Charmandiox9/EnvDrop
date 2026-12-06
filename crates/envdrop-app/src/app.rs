@@ -2,10 +2,13 @@
 
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use envdrop_core::env_parser::ParseWarningKind;
+use envdrop_core::git_protect::{GitProtectionReport, GitProtectionStatus};
 use envdrop_core::limits::{
     MAX_ENV_FILE_BYTES, MAX_PAKE_ATTEMPTS, MAX_PAYLOAD_BYTES, MAX_VARIABLES, PROTOCOL_VERSION,
     SESSION_TTL_SECS,
 };
+use envdrop_core::merge::{ConflictResolution, MergeMode};
+use envdrop_core::protocol::SessionState;
 use envdrop_core::scanner::RiskLevel;
 
 use crate::file_dialog::{pick_destination_env_file, pick_source_env_file};
@@ -156,6 +159,7 @@ impl EnvDropApp {
     }
 
     fn render_send_source_and_manual_card(&mut self, ui: &mut egui::Ui) {
+        let locked = self.state.active_session.is_some();
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading("Cargar .env o agregar variable manual");
@@ -170,7 +174,9 @@ impl EnvDropApp {
             ui.add_space(12.0);
 
             ui.horizontal(|ui| {
-                if ui.button("Seleccionar archivo .env...").clicked()
+                if ui
+                    .add_enabled(!locked, egui::Button::new("Seleccionar archivo .env..."))
+                    .clicked()
                     && let Some(selection) = pick_source_env_file()
                 {
                     self.state.apply_source_selection(selection);
@@ -226,18 +232,23 @@ impl EnvDropApp {
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.add(
+                ui.add_enabled(
+                    !locked,
                     egui::TextEdit::singleline(&mut self.state.manual_key_draft)
                         .desired_width(210.0)
                         .hint_text("NOMBRE_VARIABLE"),
                 );
-                ui.add(
+                ui.add_enabled(
+                    !locked,
                     egui::TextEdit::singleline(&mut self.state.manual_value_draft)
                         .password(true)
                         .desired_width(280.0)
                         .hint_text("Valor secreto (oculto)"),
                 );
-                if ui.button("Agregar").clicked() {
+                if ui
+                    .add_enabled(!locked, egui::Button::new("Agregar"))
+                    .clicked()
+                {
                     self.state.add_manual_entry();
                 }
             });
@@ -306,6 +317,7 @@ impl EnvDropApp {
 
     fn render_entries_card(&mut self, ui: &mut egui::Ui) {
         let mut actions = Vec::new();
+        let locked = self.state.active_session.is_some();
         let selected_count = self.state.selected_count();
         let total_count = self.state.entries.len();
 
@@ -322,13 +334,13 @@ impl EnvDropApp {
 
                 let has_entries = total_count > 0;
                 if ui
-                    .add_enabled(has_entries, egui::Button::new("Todas"))
+                    .add_enabled(has_entries && !locked, egui::Button::new("Todas"))
                     .clicked()
                 {
                     self.state.toggle_select_all(true);
                 }
                 if ui
-                    .add_enabled(has_entries, egui::Button::new("Ninguna"))
+                    .add_enabled(has_entries && !locked, egui::Button::new("Ninguna"))
                     .clicked()
                 {
                     self.state.toggle_select_all(false);
@@ -362,7 +374,10 @@ impl EnvDropApp {
                     ui.push_id(item.id, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let mut selected = item.entry.selected;
-                            if ui.checkbox(&mut selected, "").changed() {
+                            if ui
+                                .add_enabled(!locked, egui::Checkbox::without_text(&mut selected))
+                                .changed()
+                            {
                                 actions.push(EntryAction::SetSelected(item.id, selected));
                             }
 
@@ -395,7 +410,10 @@ impl EnvDropApp {
                             if ui.button(toggle_text).clicked() {
                                 actions.push(EntryAction::ToggleReveal(item.id));
                             }
-                            if ui.button("Quitar").clicked() {
+                            if ui
+                                .add_enabled(!locked, egui::Button::new("Quitar"))
+                                .clicked()
+                            {
                                 actions.push(EntryAction::Remove(item.id));
                             }
                         });
@@ -421,7 +439,8 @@ impl EnvDropApp {
             ui.label(RichText::new("Paquete en memoria listo para enviar").strong());
             ui.add_space(6.0);
 
-            let can_prepare = self.state.selected_count() > 0;
+            let can_prepare =
+                self.state.selected_count() > 0 && self.state.active_session.is_none();
             if ui
                 .add_enabled(
                     can_prepare,
@@ -569,11 +588,95 @@ impl EnvDropApp {
         });
 
         self.render_sas_verification_card(ui);
+        self.render_sender_transfer_card(ui);
+    }
 
-        if self.state.sas_verified {
-            ui.add_space(10.0);
-            render_e2ee_verified_badge(ui);
+    fn render_sender_transfer_card(&mut self, ui: &mut egui::Ui) {
+        if !self.state.sas_verified && self.state.completed_applied_count.is_none() {
+            return;
         }
+
+        ui.add_space(14.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Transferencia E2EE de variables (Fase 5)").strong());
+            ui.add_space(6.0);
+
+            if let Some(applied_count) = self.state.completed_applied_count {
+                ui.label(
+                    RichText::new(format!(
+                        "Transferencia completada ({applied_count} variables aplicadas en el receptor). \
+                         Los buffers sensibles en memoria fueron limpiados (zeroize)."
+                    ))
+                    .strong()
+                    .color(SUCCESS_FG),
+                );
+                return;
+            }
+
+            if self.state.session_state == SessionState::Transferring
+                || self.state.sender_transfer_approved
+            {
+                ui.label(
+                    RichText::new(
+                        "Cifrando y enviando variables seleccionadas por el canal E2EE; \
+                         esperando confirmación de escritura del receptor...",
+                    )
+                    .color(ACCENT),
+                );
+                return;
+            }
+
+            if self.state.sender_transfer_ready && !self.state.sender_transfer_approved {
+                let count = self.state.prepared_package.as_ref().map_or(0, |pkg| pkg.len());
+                ui.label(
+                    RichText::new(format!(
+                        "Doble autorización requerida: el receptor ya eligió destino y aprobó la recepción. \
+                         ¿Autorizar el envío cifrado de {count} variables?"
+                    ))
+                    .strong()
+                    .color(WARN_FG),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Autorizar y enviar valores").clicked() {
+                        self.state.approve_sender_transfer();
+                    }
+                    if ui.button("Cancelar sesión").clicked() {
+                        self.state.cancel_pairing();
+                    }
+                });
+                return;
+            }
+
+            ui.label(
+                RichText::new("Canal E2EE autenticado (XChaCha20-Poly1305)")
+                    .strong()
+                    .color(SUCCESS_FG),
+            );
+            ui.add_space(4.0);
+            if let Some(pkg) = &self.state.prepared_package {
+                ui.label(
+                    RichText::new(format!(
+                        "Manifiesto enviado ({} claves, sin valores): {}",
+                        pkg.len(),
+                        pkg.manifest_keys().join(", ")
+                    ))
+                    .monospace()
+                    .small()
+                    .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+            }
+            ui.label(
+                RichText::new(
+                    "Esperando a que el receptor seleccione el destino, revise conflictos \
+                     y autorice la recepción...",
+                )
+                .small()
+                .color(TEXT_MUTED),
+            );
+        });
     }
 
     fn render_sas_verification_card(&mut self, ui: &mut egui::Ui) {
@@ -714,7 +817,13 @@ impl EnvDropApp {
                     self.state.cancel_pairing();
                 }
 
-                if ui.button("Elegir destino local...").clicked()
+                if ui
+                    .add_enabled(
+                        !self.state.receiver_transfer_approved
+                            && self.state.session_state != SessionState::Transferring,
+                        egui::Button::new("Elegir destino local..."),
+                    )
+                    .clicked()
                     && let Some(selection) = pick_destination_env_file()
                 {
                     self.state.apply_destination_selection(selection);
@@ -749,11 +858,242 @@ impl EnvDropApp {
         });
 
         self.render_sas_verification_card(ui);
+        self.render_receiver_transfer_card(ui);
+    }
 
-        if self.state.sas_verified {
-            ui.add_space(10.0);
-            render_e2ee_verified_badge(ui);
+    fn render_receiver_transfer_card(&mut self, ui: &mut egui::Ui) {
+        if !self.state.sas_verified && self.state.completed_applied_count.is_none() {
+            return;
         }
+
+        ui.add_space(14.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Recepción, Git Protection y Smart ENV Merge").strong());
+            ui.add_space(6.0);
+
+            if let Some(applied_count) = self.state.completed_applied_count {
+                ui.label(
+                    RichText::new(format!(
+                        "Recepción completada: {applied_count} variables aplicadas de forma atómica \
+                         con permisos restrictivos. Buffers sensibles limpiados (zeroize)."
+                    ))
+                    .strong()
+                    .color(SUCCESS_FG),
+                );
+                return;
+            }
+
+            ui.label(
+                RichText::new("Canal E2EE autenticado (XChaCha20-Poly1305)")
+                    .strong()
+                    .color(SUCCESS_FG),
+            );
+            ui.add_space(8.0);
+
+            if self.state.incoming_manifest_keys.is_empty() {
+                ui.label(
+                    RichText::new("Esperando manifiesto de claves del emisor (sin valores)...")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "Manifiesto recibido ({} claves, valores ocultos hasta doble autorización):",
+                        self.state.incoming_manifest_keys.len()
+                    ))
+                    .small()
+                    .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(self.state.incoming_manifest_keys.join(", "))
+                        .monospace()
+                        .small()
+                        .color(ACCENT),
+                );
+            }
+
+            ui.add_space(10.0);
+            if self.state.selected_destination.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Elige un archivo destino local para continuar.")
+                            .small()
+                            .color(WARN_FG),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.state.receiver_transfer_approved,
+                            egui::Button::new("Elegir destino local..."),
+                        )
+                        .clicked()
+                        && let Some(selection) = pick_destination_env_file()
+                    {
+                        self.state.apply_destination_selection(selection);
+                    }
+                });
+            }
+
+            if let Some(report) = &self.state.git_protection {
+                ui.add_space(6.0);
+                render_git_protection_banner(ui, report);
+            }
+
+            if !self.state.incoming_manifest_keys.is_empty()
+                && self.state.selected_destination.is_some()
+            {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Smart ENV Merge").strong());
+                ui.add_space(6.0);
+
+                let locked = self.state.receiver_transfer_approved;
+                let mut selected_mode = self.state.merge_mode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(!self.state.destination_exists && !locked, |ui| {
+                        if ui
+                            .selectable_label(selected_mode == MergeMode::Create, "Crear")
+                            .clicked()
+                        {
+                            selected_mode = MergeMode::Create;
+                        }
+                    });
+                    ui.add_enabled_ui(!locked, |ui| {
+                        if ui
+                            .selectable_label(selected_mode == MergeMode::Combine, "Combinar")
+                            .clicked()
+                        {
+                            selected_mode = MergeMode::Combine;
+                        }
+                        if ui
+                            .selectable_label(selected_mode == MergeMode::Replace, "Reemplazar")
+                            .clicked()
+                        {
+                            selected_mode = MergeMode::Replace;
+                        }
+                    });
+                });
+                if selected_mode != self.state.merge_mode {
+                    self.state.set_merge_mode(selected_mode);
+                }
+
+                if self.state.destination_exists {
+                    ui.label(
+                        RichText::new("Modo Crear deshabilitado porque el archivo destino ya existe.")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                if let Some(preview) = &self.state.merge_preview {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Nuevas: {} | Conflictos: {} | Locales conservadas: {}",
+                            preview.new_keys.len(),
+                            preview.conflict_keys.len(),
+                            preview.kept_local_keys.len()
+                        ))
+                        .small()
+                        .color(TEXT_PRIMARY),
+                    );
+
+                    if self.state.merge_mode == MergeMode::Combine
+                        && !preview.conflict_keys.is_empty()
+                    {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Resolución de conflictos (solo nombres de clave; valores ocultos):",
+                            )
+                            .small()
+                            .color(WARN_FG),
+                        );
+                        ui.add_space(4.0);
+
+                        let conflicts: Vec<(String, ConflictResolution)> = preview
+                            .conflict_keys
+                            .iter()
+                            .map(|key| {
+                                let res = self
+                                    .state
+                                    .conflict_resolutions
+                                    .get(key)
+                                    .copied()
+                                    .unwrap_or(ConflictResolution::UseIncoming);
+                                (key.clone(), res)
+                            })
+                            .collect();
+
+                        for (key, current_res) in conflicts {
+                            let mut next_res = current_res;
+                            ui.push_id(&key, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&key)
+                                            .monospace()
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_enabled_ui(!locked, |ui| {
+                                        if ui
+                                            .radio(
+                                                next_res == ConflictResolution::UseIncoming,
+                                                "Usar entrante",
+                                            )
+                                            .clicked()
+                                        {
+                                            next_res = ConflictResolution::UseIncoming;
+                                        }
+                                        if ui
+                                            .radio(
+                                                next_res == ConflictResolution::KeepLocal,
+                                                "Conservar local",
+                                            )
+                                            .clicked()
+                                        {
+                                            next_res = ConflictResolution::KeepLocal;
+                                        }
+                                    });
+                                });
+                            });
+                            if next_res != current_res {
+                                self.state.set_conflict_resolution(&key, next_res);
+                            }
+                        }
+                    }
+                }
+
+                ui.add_space(10.0);
+                if self.state.receiver_transfer_approved {
+                    if self.state.session_state == SessionState::Transferring {
+                        ui.label(
+                            RichText::new(
+                                "Descifrando valores y aplicando escritura atómica local...",
+                            )
+                            .color(ACCENT),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Recepción autorizada. Esperando la autorización final del emisor...",
+                            )
+                            .color(WARN_FG),
+                        );
+                    }
+                } else {
+                    let can_approve = self.state.can_approve_receiver_transfer();
+                    if ui
+                        .add_enabled(can_approve, egui::Button::new("Autorizar recepción"))
+                        .clicked()
+                    {
+                        self.state.approve_receiver_transfer();
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -800,15 +1140,30 @@ fn format_revealed_preview(raw: &str) -> String {
     }
 }
 
-fn render_e2ee_verified_badge(ui: &mut egui::Ui) {
-    theme::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Canal E2EE autenticado (XChaCha20-Poly1305) — listo para Fase 5")
-                .strong()
-                .color(SUCCESS_FG),
-        );
-    });
+fn render_git_protection_banner(ui: &mut egui::Ui, report: &GitProtectionReport) {
+    let (message, color) = if report.is_high_risk() {
+        (
+            "Alerta Git (riesgo alto): el archivo destino está rastreado o expuesto en Git.",
+            ERROR_FG,
+        )
+    } else if report.is_warning() {
+        (
+            "Advertencia Git: el destino está dentro de un repositorio Git sin cobertura en .gitignore.",
+            WARN_FG,
+        )
+    } else if matches!(report.status, GitProtectionStatus::IgnoredByGit) {
+        (
+            "Protección Git: el archivo destino está cubierto por .gitignore.",
+            SUCCESS_FG,
+        )
+    } else {
+        (
+            "Protección Git: el archivo destino no se encuentra dentro de un repositorio Git.",
+            TEXT_MUTED,
+        )
+    };
+
+    ui.label(RichText::new(message).small().strong().color(color));
 }
 
 fn render_protocol_limits_card(ui: &mut egui::Ui) {
@@ -858,13 +1213,15 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use envdrop_core::crypto::PakeHandshake;
+    use envdrop_core::env_parser::parse_env_file;
     use envdrop_core::error::CoreError;
     use envdrop_core::invite::InviteCode;
+    use envdrop_core::merge::{ConflictResolution, MergeMode};
     use envdrop_core::policy::AuthorizedPath;
     use envdrop_core::protocol::{SessionRole, SessionState};
 
     use crate::qr::QrMatrix;
-    use crate::session_worker::validate_relay_url;
+    use crate::session_worker::{SessionController, validate_relay_url};
 
     use super::*;
 
@@ -883,6 +1240,16 @@ mod tests {
             .expect("workspace root")
             .join("fixtures")
             .join("sample.env")
+    }
+
+    fn sample_conflict_fixture_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates directory")
+            .parent()
+            .expect("workspace root")
+            .join("fixtures")
+            .join("sample-conflict.env")
     }
 
     #[test]
@@ -1212,5 +1579,170 @@ mod tests {
         let debug_output = format!("{state:?}");
         assert!(!debug_output.contains("SECRET-PASSPHRASE-9999"));
         assert!(debug_output.contains("has_active_invite: true"));
+    }
+
+    #[test]
+    fn phase5_receiver_merge_and_atomic_write_preserves_local_and_wipes_buffers() {
+        let temp_dir = create_temp_test_dir("phase5_merge");
+        let dest_path = temp_dir.join(".env.local");
+        fs::copy(sample_conflict_fixture_path(), &dest_path).expect("copy sample-conflict fixture");
+
+        let authorized_dest = AuthorizedPath::authorize_destination_file(dest_path.clone())
+            .expect("authorize destination file");
+        let authorized_source = AuthorizedPath::authorize_existing_file(sample_fixture_path())
+            .expect("authorize sample fixture");
+        let incoming_entries = parse_env_file(&authorized_source)
+            .expect("parse sample fixture")
+            .entries;
+        let manifest_keys: Vec<String> = incoming_entries
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect();
+
+        let mut state = AppState::default();
+        state.set_mode(AppMode::Receive);
+        state.apply_destination_selection(Ok(authorized_dest));
+        assert!(state.destination_exists);
+        assert_eq!(state.merge_mode, MergeMode::Combine);
+        assert_eq!(state.existing_destination_entries.len(), 4);
+
+        state.sas_verified = true;
+        state.incoming_manifest_keys = manifest_keys;
+        state.recompute_merge_preview();
+        state.set_conflict_resolution("DEMO_APP_PORT", ConflictResolution::KeepLocal);
+
+        state.handle_received_bundle(incoming_entries);
+
+        assert!(state.last_error.is_none());
+        assert!(state.existing_destination_entries.is_empty());
+
+        let written_auth =
+            AuthorizedPath::authorize_existing_file(dest_path).expect("authorize written file");
+        let written_entries = parse_env_file(&written_auth)
+            .expect("parse written file")
+            .entries;
+
+        let find_val = |key: &str| -> String {
+            written_entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| entry.value.expose_secret().to_owned())
+                .unwrap_or_else(|| panic!("missing expected key {key}"))
+        };
+
+        assert_eq!(find_val("DEMO_LOCAL_ONLY_VAR"), "kept-during-merge");
+        assert_eq!(find_val("DEMO_APP_PORT"), "9090");
+        assert_eq!(
+            find_val("DUMMY_DATABASE_URL"),
+            "postgres://demo_user:demo_pass@localhost:5432/envdrop_demo"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn merge_mode_create_is_blocked_when_destination_exists() {
+        let temp_dir = create_temp_test_dir("phase5_create_blocked");
+        let dest_path = temp_dir.join(".env.local");
+        fs::write(&dest_path, "EXISTING_KEY=existing-value\n").expect("write existing dest");
+
+        let authorized_dest = AuthorizedPath::authorize_destination_file(dest_path)
+            .expect("authorize existing destination");
+
+        let mut state = AppState::default();
+        state.set_mode(AppMode::Receive);
+        state.apply_destination_selection(Ok(authorized_dest));
+        state.sas_verified = true;
+        state.incoming_manifest_keys = vec![String::from("NEW_KEY")];
+        state.recompute_merge_preview();
+
+        assert!(state.destination_exists);
+        assert_eq!(state.merge_mode, MergeMode::Combine);
+        assert!(state.can_approve_receiver_transfer());
+
+        state.set_merge_mode(MergeMode::Create);
+        assert!(!state.can_approve_receiver_transfer());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn app_state_debug_redacts_existing_destination_entries() {
+        let temp_dir = create_temp_test_dir("phase5_debug_redact");
+        let dest_path = temp_dir.join(".env.local");
+        fs::copy(sample_conflict_fixture_path(), &dest_path).expect("copy sample-conflict fixture");
+
+        let authorized_dest = AuthorizedPath::authorize_destination_file(dest_path)
+            .expect("authorize existing destination");
+
+        let mut state = AppState::default();
+        state.apply_destination_selection(Ok(authorized_dest));
+
+        let debug_output = format!("{state:?}");
+        assert!(debug_output.contains("existing_destination_entries_count: 4"));
+        assert!(!debug_output.contains("local_dev_pass"));
+        assert!(!debug_output.contains("local-placeholder-jwt-secret-override"));
+        assert!(!debug_output.contains("kept-during-merge"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn sender_entries_and_package_are_locked_while_session_active() {
+        let authorized = AuthorizedPath::authorize_existing_file(sample_fixture_path())
+            .expect("should authorize sample fixture");
+        let conflict_auth = AuthorizedPath::authorize_existing_file(sample_conflict_fixture_path())
+            .expect("should authorize conflict fixture");
+
+        let mut state = AppState::default();
+        state.apply_source_selection(Ok(authorized));
+        state.prepare_transfer_package();
+
+        let original_len = state.entries.len();
+        let original_selected = state.selected_count();
+        let first_id = state.entries[0].id;
+        let pkg = state
+            .prepared_package
+            .clone()
+            .expect("package should be prepared");
+
+        state.active_session = Some(SessionController::start_sender(
+            String::from("ws://127.0.0.1:0/ws"),
+            pkg,
+            None,
+        ));
+
+        state.apply_source_selection(Ok(conflict_auth));
+        assert_eq!(state.entries.len(), original_len);
+
+        state.manual_key_draft = String::from("LOCKED_TEST_KEY");
+        state.manual_value_draft = String::from("locked-secret-value");
+        state.add_manual_entry();
+        assert_eq!(state.entries.len(), original_len);
+
+        state.set_entry_selected(first_id, false);
+        assert!(state.entries[0].entry.selected);
+
+        state.toggle_select_all(false);
+        assert_eq!(state.selected_count(), original_selected);
+
+        state.remove_entry(first_id);
+        assert_eq!(state.entries.len(), original_len);
+
+        state.prepare_transfer_package();
+        assert_eq!(
+            state.prepared_package.as_ref().map(|p| p.len()),
+            Some(original_selected)
+        );
+
+        state.toggle_reveal(first_id);
+        assert!(state.entries[0].revealed);
+        state.hide_all_values();
+        assert!(!state.entries[0].revealed);
+
+        state.clear_sensitive_state();
+        assert!(state.active_session.is_none());
+        assert!(state.entries.is_empty());
+        assert!(state.prepared_package.is_none());
     }
 }
