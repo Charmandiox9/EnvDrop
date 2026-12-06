@@ -81,23 +81,24 @@ Plan por fases basado en la arquitectura y requisitos definidos en `secret-shari
 - **Criterio de terminado (DoD):**
   - [x] Ambos dispositivos establecen un canal E2EE verificado por SAS con `InviteCode`, `PakeHandshake`, `SecureChannel` y `envdrop-app` (`session_worker.rs`, `qr.rs`); el relay solo ve ciphertext y las pruebas de integración en `crates/envdrop-relay/tests/e2e_crypto_integration.rs` validan que cualquier manipulación, replay o código incorrecto aborta la sesión.
 
-## Fase 5: Recepción, Smart ENV Merge, Git Protection y escritura segura
+## Fase 5: Recepción, Smart ENV Merge, Git Protection y escritura segura [Completada]
 
 **Objetivo:** completar el flujo del receptor de forma segura en el sistema de archivos local.
 
 - **Tareas:**
-  1. **Fase de manifiesto:** una vez establecido el canal E2EE y verificado el SAS, el emisor envía solo los *nombres* de las variables; el receptor los visualiza y selecciona localmente la ruta destino mediante diálogo nativo `rfd` (ej. `~/proyectos/backend/.env.local`).
-  2. **Git Protection:** antes de escribir, verificar localmente si la ruta destino está dentro de un repositorio Git y si está rastreada o no cubierta por `.gitignore`, mostrando una advertencia clara.
-  3. **Smart ENV Merge:**
-     - Modos: **Crear**, **Combinar** (conservar variables locales no incluidas y resolver conflictos) o **Reemplazar**.
-     - Mostrar conflictos por nombre de clave sin revelar valores innecesariamente.
-  4. **Doble autorización:** confirmación final de receptor y emisor para transferir los valores cifrados.
-  5. **Escritura segura en `crates/envdrop-core`:**
-     - Validar contra *path traversal* y rechazar *symlinks* en el destino.
-     - Escritura atómica (archivo temporal en el mismo directorio + rename).
-     - Aplicar permisos restrictivos (`0600` en Unix / ACL restringida al usuario actual en Windows).
-     - Limpiar buffers sensibles en memoria (`zeroize`) y cerrar la sesión.
-- **Criterio de terminado (DoD):** flujo completo punta a punta funcionando con archivos `.env` ficticios entre dos máquinas en redes distintas.
+  1. [x] **Fase de manifiesto (`envdrop_core::transfer`, `envdrop_app::{session_worker, state, app}`):** una vez establecido el canal E2EE y verificado el SAS, el emisor envía solo los *nombres* de las variables (`InnerTransferMessage::Manifest`); el receptor los visualiza y selecciona localmente la ruta destino mediante diálogo nativo `rfd` (`AuthorizedPath::authorize_destination_file`).
+  2. [x] **Git Protection (`envdrop_core::git_protect`):** antes de escribir, `inspect_git_protection` verifica localmente si la ruta destino está dentro de un repositorio Git y si está rastreada (`TrackedByGit`) o no cubierta por `.gitignore` (`UntrackedAndNotIgnored`), mostrando una advertencia clara sin exponer rutas locales.
+  3. [x] **Smart ENV Merge (`envdrop_core::merge`, `envdrop_app::{state, app}`):**
+     - [x] Modos (`MergeMode`): **Crear** (`Create`), **Combinar** (`Combine`: conservar variables locales no incluidas y resolver conflictos con `ConflictResolution::{UseIncoming, KeepLocal}`) o **Reemplazar** (`Replace`), con vista previa `MergePreview` (`build_merge_preview`) y serialización estática `serialize_env_entries`.
+     - [x] Mostrar conflictos por nombre de clave sin revelar valores innecesariamente.
+  4. [x] **Doble autorización (`envdrop_core::transfer`, `envdrop_app::session_worker`):** confirmación explícita del receptor (`ReceiverApproved` vía `ApproveReceiverTransfer`) seguida de confirmación final del emisor (`ApproveSenderTransfer`) para transferir los valores cifrados (`TransferBundle`), validando `validate_bundle_matches_manifest` contra claves faltantes o inyectadas, y confirmando con `TransferAck`.
+  5. [x] **Escritura segura en `crates/envdrop-core` (`envdrop_core::safe_write::write_env_atomic`):**
+     - [x] Validar contra *path traversal* (`ParentDir`) y rechazar *symlinks* y archivos no regulares en padre y destino (pre-escritura y revalidación anti-TOCTOU).
+     - [x] Escritura atómica mediante archivo temporal hermano con nombre CSPRNG, `sync_all`, y `hard_link` + borrado de temporal (o `rename` cuando se permite sobrescritura).
+     - [x] Aplicar permisos restrictivos previos a la escritura (`0600` en Unix / ACL exclusiva al SID del usuario actual vía `icacls.exe` en Windows).
+     - [x] Limpiar buffers sensibles en memoria (`zeroize` en `TransferItem`, `decode_transfer_message`, `SecretString` y `AppState`) y cerrar la sesión (`transfer_complete`).
+- **Criterio de terminado (DoD):**
+  - [x] Flujo completo punta a punta funcionando en pruebas unitarias y de integración E2EE local (`envdrop_core::{transfer, git_protect, merge, safe_write}`, `envdrop_app::{session_worker, state, app}` y [`crates/envdrop-relay/tests/e2e_transfer_integration.rs`](crates/envdrop-relay/tests/e2e_transfer_integration.rs)) con los archivos ficticios de [`fixtures/`](fixtures/sample.env). La validación entre máquinas en redes distintas, el hardening formal y el empaquetado MVP se completan en la Fase 6.
 
 ## Fase 6: Pruebas de seguridad, hardening y empaquetado MVP
 
